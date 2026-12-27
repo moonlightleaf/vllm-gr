@@ -62,8 +62,33 @@ class CudaBeamAttentionContext(BeamAttentionContext):
             device=device,
         )
 
+    @property
+    def device_memory_bytes(self) -> int:
+        """Persistent tensors owned by this context, excluding borrowed native KV."""
+        tensors = (
+            self.pool_key_ptrs,
+            self.pool_value_ptrs,
+            self.suffix_k_buf,
+            self.suffix_v_buf,
+            self.aux_key_buf,
+            self.aux_value_buf,
+            self.decode_step_buf,
+            self.decision.sequence,
+            self.decision.beam_scores,
+            self.decision.group_token_num,
+        )
+        return sum(t.nbytes for t in tensors if t is not None) + sum(
+            pool.unshared_key.nbytes + pool.unshared_value.nbytes for pool in self.pools
+        )
 
-def create_beam_context(runner: Any, gr_cfg: Any, max_batch: int = 1) -> BeamAttentionContext:
+
+def create_beam_context(
+    runner: Any,
+    gr_cfg: Any,
+    max_batch: int = 1,
+    *,
+    num_full_attention_layers: int | None = None,
+) -> CudaBeamAttentionContext:
     from vllm_gr.platforms import get_current_gr_platform
     from vllm_gr.v1.worker.gr_context import _create_beam_context
 
@@ -72,6 +97,7 @@ def create_beam_context(runner: Any, gr_cfg: Any, max_batch: int = 1) -> BeamAtt
         gr_cfg,
         max_batch=max_batch,
         context_cls=CudaBeamAttentionContext,
+        num_full_attention_layers=num_full_attention_layers,
         enable_short_suffix_attention=(
             gr_cfg.enable_short_suffix_attention
             and get_current_gr_platform().supports_short_suffix_attention

@@ -168,7 +168,7 @@ This changes how the compiler traces all vLLM IR operations in this engine,
 including RMSNorm and RoPE. CUDA graphs remain available. Other deployments
 inherit vLLM defaults unless they explicitly set this option.
 
-## Qwen3.5 text prefill on CUDA
+## Qwen3.5 text Beam Search on CUDA
 
 Qwen3.5 dense and MoE text decoders share the same eager CUDA ModelRunner V2
 path. Choose a checkpoint that fits on one device with its BF16 weights,
@@ -176,8 +176,11 @@ caches and workspaces. The model configuration determines the order and
 number of full-attention and Gated DeltaNet (GDN) layers. vLLM runs the
 native decoder, including expert routing for MoE models.
 
-Each request supplies one text prompt and returns the top `width` next
-tokens. The engine rejects longer generations before allocation.
+Each request supplies one text prompt. Set `max_decode_steps` to the
+maximum output length, from 1 to 8 tokens. The first token comes from
+Prefill. A request with `max_tokens=1` ends there. Longer requests use
+[OneLA Decode](../design/feature/async_scheduling.md#hybrid-beam-prefill-and-decode)
+with a fixed Beam width and a four-tap GDN convolution.
 Keep the hybrid cache manager enabled and disable prefix caching explicitly.
 Use the CUDA default `gr.worker_decision=True` so that the Worker prepares
 the Top-K workspace during model loading.
@@ -212,21 +215,22 @@ with GRLLM(
         beam_width=[width],
         candidate_width=[width],
         beam_batch_sizes=[1],
-        max_decode_steps=1,
+        max_decode_steps=3,
         constraint_mode="none",
         prefix_policy="off",
         prefill_graph_enabled=False,
         beam_graph_enabled=False,
         worker_decision=True,
+        dense_prefill="off",
     ),
 ) as llm:
     params = BeamSearchParams(
-        beam_width=width, max_tokens=1, temperature=1.0, ignore_eos=True
+        beam_width=width, max_tokens=3, temperature=1.0, ignore_eos=True
     )
     (result,) = llm.beam_search(
         [{"prompt_token_ids": [4, 5]}], params, output_mode="full"
     )
-    print([(s.tokens[-1], s.cum_logprob) for s in result.sequences])
+    print([(s.tokens[-params.max_tokens :], s.cum_logprob) for s in result.sequences])
 ```
 
 Use `language_model_only=True` for the multimodal wrappers and leave
@@ -237,7 +241,10 @@ replay are unsupported. The [CUDA integration test](../../tests/e2e/test_qwen35_
 reads local checkpoint paths from `VLLM_GR_QWEN35_MODEL` for Qwen3.5-0.8B
 and `VLLM_GR_QWEN35_MOE_MODEL` for Qwen3.5-35B-A3B. Each checkpoint can
 be tested independently. A separate native vLLM process supplies the
-full-vocabulary logits for comparison at Beam widths 1, 4 and 20.
+full-vocabulary Prefill logits for comparison at Beam widths 1, 4 and 20.
+The [Decode integration test](../../tests/e2e/test_qwen35_hybrid_decode_gpu.py)
+follows the selected parents with independent native GDN states at width 20
+and compares the layer outputs bit for bit.
 
 ## ModelRunner selection
 

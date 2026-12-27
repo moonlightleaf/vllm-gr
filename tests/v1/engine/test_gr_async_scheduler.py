@@ -138,14 +138,27 @@ def _add_scheduled_session(scheduler, request):
     return session
 
 
-def _hybrid_scheduler(*, moe: bool, full_attention_group_id: int = 1):
+def _acknowledge_retirement(scheduler, session):
+    retire = SimpleNamespace(total_num_scheduled_tokens=0, finished_req_ids=set())
+    attach_gr_retirement(scheduler, retire)
+    metadata = getattr(retire, GR_RETIRE_OUTPUT_ATTR)
+    ack = GRRetireResult(metadata.session_id, metadata.owner_generation, metadata.retire_id, True)
+    assert (
+        consume_gr_retirement(scheduler, retire, SimpleNamespace(**{GR_RETIRE_RESULT_ATTR: ack}))
+        is session
+    )
+
+
+def _hybrid_scheduler(
+    *, moe: bool, full_attention_group_id: int = 1, max_steps: int = 1, num_blocks: int = 4
+):
     gr, _, _ = resolve_startup_config(
         {"attention-config": {"backend": "CUSTOM"}},
         {
             "beam_batch_sizes": [1],
             "beam_width": [4],
             "candidate_width": [4],
-            "max_decode_steps": 1,
+            "max_decode_steps": max_steps,
             "constraint_mode": "none",
             "beam_graph_enabled": False,
             "prefill_graph_enabled": False,
@@ -172,20 +185,26 @@ def _hybrid_scheduler(*, moe: bool, full_attention_group_id: int = 1):
     groups = qwen35_groups(config.model_config)
     groups.insert(full_attention_group_id, groups.pop(1))
 
-    class NativeScheduler:
+    class NativeScheduler(SimpleNamespace):
         def __init__(self, vllm_config):
-            self.__dict__.update(vars(native))
+            super().__init__(**vars(native))
             self.vllm_config = vllm_config
             self.max_num_active_reqs = 2
             self.kv_cache_manager = KVCacheManager(
                 kv_cache_config=KVCacheConfig(
-                    num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+                    num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
                 ),
                 max_model_len=256,
                 scheduler_block_size=256,
                 hash_block_size=16,
                 enable_caching=False,
             )
+
+        def finish_requests(self, request_ids, finished_status):
+            requests = [self.requests.pop(req_id) for req_id in request_ids]
+            for request in requests:
+                self.kv_cache_manager.free(request)
+            return requests
 
     class HybridScheduler(GRSchedulerMixin, NativeScheduler):
         pass
@@ -255,6 +274,67 @@ def test_hybrid_prefill_leases_all_groups_and_publishes_only_full_attention(
         update_gr_from_output(scheduler, session, scheduled, SimpleNamespace())
         assert all(block.ref_cnt == 0 for block in blocks)
         assert pool.get_num_free_blocks() == 3
+
+
+@pytest.mark.l1
+def test_hybrid_decode_budgets_full_attention_lookahead_per_request():
+    scheduler = _hybrid_scheduler(moe=False, max_steps=3)
+    prompt = list(range(15))
+    # The last output needs no KV slot. Only the third output crosses the page boundary.
+    with pytest.raises(GRAdmissionError, match="total native KV capacity"):
+        add_gr_session(scheduler, make_batch_request(3, prompt_token_ids=prompt))
+    session = add_gr_session(scheduler, make_batch_request(2, prompt_token_ids=prompt))
+    assert session.max_decode_steps == 1
+
+
+@pytest.mark.l1
+def test_hybrid_decode_reserves_lookahead_and_holds_all_groups_until_abort_drains():
+    scheduler = _hybrid_scheduler(moe=True, max_steps=3, num_blocks=5)
+    manager = scheduler.kv_cache_manager
+    native = scheduler.requests["session-0"]
+    scheduler.max_num_scheduled_tokens = 4096
+    native.num_tokens = native.num_prompt_tokens = 15
+    native.num_computed_tokens = native.num_in_flight_tokens = 0
+    session = _add_scheduled_session(
+        scheduler, make_batch_request(3, prompt_token_ids=list(range(15)))
+    )
+    busy = manager.block_pool.get_new_blocks(1)
+    assert _first_prefill_cache_pins(scheduler, session, None) is None
+    manager.block_pool.free_blocks(busy)
+    assert _first_prefill_cache_pins(scheduler, session, None) == ()
+    with gr_admission(scheduler):
+        allocated = manager.allocate_slots(native, num_new_tokens=15, has_scheduled_reqs=False)
+    assert [len(group) for group in allocated.blocks] == [1, 2, 1]
+    native.num_computed_tokens = 15
+    prefill = attach_gr_stage_metadata(scheduler, _scheduler_output(), session)
+    assert prefill.kv_blocks == (tuple(block.block_id for block in allocated.blocks[1]),)
+    native.num_computed_tokens += 1
+    decode = attach_gr_stage_metadata(scheduler, _scheduler_output(), session)
+    assert decode.input_device_state == prefill.output_device_state
+    assert decode.kv_blocks == prefill.kv_blocks
+
+    # Native abort drops its own reference, leaving both dispatch leases alive.
+    blocks = [block for group in allocated.blocks for block in group]
+    abort_gr_session(scheduler, session.session_id)
+    assert all(block.ref_cnt == 2 for block in blocks)
+    for stage, remaining in ((prefill, 1), (decode, 0)):
+        receipt = GRWorkerResult(
+            session.session_id,
+            stage.dispatch_id,
+            stage.stage_index,
+            1,
+            stage.output_device_state,
+            False,
+            owner_generation=stage.owner_generation,
+        )
+        scheduled = SimpleNamespace(**{GR_STAGE_OUTPUT_ATTR: {session.session_id: stage}})
+        output = SimpleNamespace(**{GR_WORKER_RESULT_ATTR: {session.session_id: receipt}})
+        assert update_gr_from_output(scheduler, session, scheduled, output).error is None
+        assert all(block.ref_cnt == remaining for block in blocks)
+    assert manager.block_pool.get_num_free_blocks() == 4
+    assert not scheduler.is_gr_session_retired(session.session_id)
+    _acknowledge_retirement(scheduler, session)
+    assert scheduler.is_gr_session_retired(session.session_id)
 
 
 @pytest.mark.l1
@@ -1884,14 +1964,7 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     assert not session._in_flight_dispatches
     assert not _gr_session_ready_to_finalize(session)
     assert state.pending is not None and staged.ref_cnt == 2
-    retire = SimpleNamespace(total_num_scheduled_tokens=0, finished_req_ids=set())
-    attach_gr_retirement(scheduler, retire)
-    metadata = getattr(retire, GR_RETIRE_OUTPUT_ATTR)
-    ack = GRRetireResult(metadata.session_id, metadata.owner_generation, metadata.retire_id, True)
-    assert (
-        consume_gr_retirement(scheduler, retire, SimpleNamespace(**{GR_RETIRE_RESULT_ATTR: ack}))
-        is session
-    )
+    _acknowledge_retirement(scheduler, session)
     assert _gr_session_ready_to_finalize(session)
 
     def finish_requests(request_id: str, _status: object) -> None:

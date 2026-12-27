@@ -13,9 +13,13 @@ from vllm_gr.models.beam_model_spec import (
     FullAttentionLayerSpec,
     GDNLayerSpec,
 )
-from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+from vllm_gr.v1.beam.admission import beam_execution_batch_limit, beam_limits
 from vllm_gr.v1.beam.kv_cache_mapping import BeamKVCacheMapping
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
+from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
+    BeamPostprocessWorkspace,
+    BeamPostprocessWorkspaceKey,
+)
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 
 
@@ -79,6 +83,91 @@ def _validate_gdn_ssm_layout(state: torch.Tensor, prefill_backend: str | None, n
         raise ValueError(f"CUDA GDN ssm_state requires 16-byte alignment for {name}")
 
 
+def _hybrid_workspace(runner: Any) -> BeamPostprocessWorkspace:
+    from vllm_gr.config import resolve_candidate_width
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
+
+    cfg = _get_gr_config(runner)
+    pool = getattr(runner, "_beam_postprocess_workspaces", None)
+    if pool is None or cfg.beam_max_width is None:
+        raise ValueError("Hybrid Beam requires a prewarmed postprocess workspace")
+    key = BeamPostprocessWorkspaceKey(
+        cfg.beam_max_width, resolve_candidate_width(cfg), runner.model_config.dtype
+    )
+    workspace: BeamPostprocessWorkspace = pool.require(key)
+    if workspace.max_decode_steps != cfg.beam_max_decode_steps or workspace.device != runner.device:
+        raise ValueError("Hybrid Beam workspace capacity or device changed")
+    return workspace
+
+
+def reserve_hybrid_decode_storage(runner: Any) -> int:
+    """Reserve both kinds of suffix storage before native KV memory profiling."""
+    from vllm_gr.models import get_beam_model_spec
+    from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
+
+    cfg = _get_gr_config(runner)
+    if cfg.beam_max_decode_steps == 1:
+        return 0
+
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLAWorkspace
+
+    workspace = _hybrid_workspace(runner)
+    spec = get_beam_model_spec(runner.model_config)
+    storage = OneLAWorkspace(
+        spec,
+        workspace.key.beam_width,
+        workspace.max_decode_steps,
+        workspace.device,
+        max_batch=workspace.max_batch,
+    )
+    # There is no native KV mapping yet. Only full-attention layers own K/V pools.
+    context = create_beam_context(
+        runner,
+        cfg,
+        max_batch=workspace.max_batch,
+        num_full_attention_layers=sum(isinstance(x, FullAttentionLayerSpec) for x in spec.layers),
+    )
+    runner._gr_onela_workspace = storage
+    runner._gr_hybrid_beam_context = context
+    return int(storage.device_memory_bytes + context.device_memory_bytes)
+
+
+def _validate_hybrid_decode_storage(runner: Any, spec: BeamModelSpec, num_layers: int) -> None:
+    from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
+
+    workspace = _hybrid_workspace(runner)
+    context = getattr(runner, "_gr_hybrid_beam_context", None)
+    storage = getattr(runner, "_gr_onela_workspace", None)
+    width, steps = workspace.key.beam_width, workspace.max_decode_steps
+    model = runner.model_config
+    pool_shape = (
+        workspace.max_batch,
+        width,
+        model.get_num_kv_heads(runner.parallel_config),
+        steps,
+        model.get_head_size(),
+    )
+    if (
+        context is None
+        or storage is None
+        or context.max_batch != workspace.max_batch
+        or context.max_beams != width
+        or context.max_decode_steps != steps
+        or len(context.pools) != num_layers
+        or context.pools[0].unshared_key.shape != pool_shape
+        or context.pools[0].unshared_key.dtype != model.dtype
+        or context.pools[0].unshared_key.device != runner.device
+    ):
+        raise ValueError("Hybrid Beam requires matching preallocated Decode storage")
+    BeamSearchRunner.validate_resources(
+        context, workspace, beam_width=width, max_new_tokens=steps, kv_slot=workspace.max_batch - 1
+    )
+    storage.validate(
+        spec, max_batch=workspace.max_batch, width=width, max_tokens=steps, device=runner.device
+    )
+
+
 def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCacheMapping) -> None:
     """Check the native CUDA views before publishing any Beam pool indices."""
     from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -86,6 +175,10 @@ def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCa
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
     from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
+
+    decode = beam_limits(runner.vllm_config).execution_mode == "hybrid_decode"
+    if decode:
+        _validate_hybrid_decode_storage(runner, model_spec, len(mapping.full_attention_layer_names))
 
     kv_cache_config = runner.kv_cache_config
     num_blocks = kv_cache_config.num_blocks
@@ -149,6 +242,14 @@ def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCa
                 or spec.dtypes != state_dtypes
             ):
                 raise ValueError(f"Invalid native CUDA GDN attention or state for {name}")
+            if decode and (
+                layer.activation != "silu"
+                or layer.gqa_interleaved_layout
+                or layer.beta_scale != 1.0
+            ):
+                raise ValueError(
+                    f"OneLA requires SiLU and standard Qwen3.5 GDN projections for {name}"
+                )
             conv_state, ssm_state = kv_cache
             for component, state, shape, dtype in zip(
                 ("conv_state", "ssm_state"),
@@ -171,6 +272,8 @@ def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCa
 
     for pool_index, name in enumerate(mapping.full_attention_layer_names):
         layers[name]._beam_pool_index = pool_index
+    if decode:
+        runner._beam_context = runner._gr_hybrid_beam_context
     runner._gr_beam_kv_cache_mapping = mapping
 
 
@@ -247,6 +350,10 @@ def _require_released_v2_runtime(runner: Any) -> None:
 def close_v2_model_runtime(runner: Any) -> None:
     """Release model bindings only on reload, failed model load or shutdown."""
     close_v2_runtime(runner)
+    if hasattr(runner, "_gr_onela_workspace"):
+        del runner._gr_onela_workspace
+    if hasattr(runner, "_gr_hybrid_beam_context"):
+        del runner._gr_hybrid_beam_context
     for processor in getattr(runner, "_gr_vocab_slice_processors", ()):
         processor._gr_vocab_slice = None
     setattr(runner, "_gr_vocab_slice_processors", ())

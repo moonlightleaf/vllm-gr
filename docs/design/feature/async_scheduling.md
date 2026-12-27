@@ -114,7 +114,7 @@ scheduler stops issuing stages, drains outstanding work, discards a late
 success and releases the owner before admitting the next batch. See
 [Beam state lifetime](../module/beam_state.md#streams-graphs-and-retirement).
 
-## Hybrid Beam Prefill
+## Hybrid Beam Prefill and Decode
 
 The Scheduler and Worker each build a [BeamKVCacheMapping](../../../vllm_gr/v1/beam/kv_cache_mapping.py)
 from their local vLLM `KVCacheConfig`. The mapping follows decoder indices
@@ -127,16 +127,44 @@ Each SSM slot must be contiguous and disjoint from the next. Backends that
 use vLLM's `scatter_states` also require a 16-byte aligned starting offset
 and stride between slots. Aligned padding between slots is valid.
 
-Prefill produces the only output token, so the reservation covers the prompt.
-The native coordinator budgets every group. Each GDN layer stores its
-convolution history and recurrent state in the same native Mamba cache slot.
+Prefill produces the first output token. The native coordinator reserves
+the prompt and `max_tokens - 1` lookahead tokens, including full-attention
+pages crossed during Decode. Native metadata retains every group. Only the
+full-attention block IDs appear in `GRStageMetadata.kv_blocks`.
 
-The dispatch holds references to all groups until the corresponding work
-completes. Native scheduling metadata retains every group. Only the
-full-attention group's block IDs appear in `GRStageMetadata.kv_blocks`.
-The native block tables use the same group order on both sides of dispatch.
-The Worker uses decoder layer order for Beam pool indices and leaves both
-GDN states on the native Prefill path. No branch state is copied or reordered.
+With one complete prompt, no prefix caching and no speculative decoding,
+each GDN group has one stable slot. Each dispatch pins every cache group
+until its work completes. The Worker uses the Host block IDs to select
+read-only views of the same slots that native Prefill writes. The FP32
+recurrent matrix keeps its native `[1, HV, V, K]` layout. The BF16
+convolution tail uses `[1, C, 3]` with the native strides. A sequence-first
+cache only needs a view that swaps the last two axes. Neither path copies
+the prompt state or reads a device index back to the Host.
+
+[OneLA](../../../vllm_gr/v1/worker/cuda/onela_backend.py) replaces only
+the GDN core in the current Decode forward context. Projections, gating,
+normalization and the MLP stay in the model. Full attention uses the Beam
+prefix and suffix pools. At each step, the Worker resolves direct selection
+parents once into a shared `[1, width, step]` path that excludes the Prefill
+root. A live branch pointing to an unwritten row reports a dispatch error.
+
+For multi-token hybrid deployments, model loading reserves the OneLA
+workspace and one Beam attention context before KV memory profiling.
+Both use the prewarmed postprocess capacity. Only full-attention layers
+receive suffix K/V pools. KV initialization validates both allocations
+against the model and the native cache groups before publishing the
+context and layer indices. Replacing the native cache invalidates the
+bindings and prompt views. After the previous owner drains, a new
+binding can reuse the same model-owned storage. Uniform models and
+single-token deployments keep their usual context initialization.
+
+Each GDN layer stores BF16 raw convolution inputs and FP32 decay, delta
+and normalized key records. Each field is contiguous in step, request,
+Beam and feature order. The capacity is `max_decode_steps - 2` records per
+Beam for multi-token deployments. A shorter request uses a prefix view.
+The final Decode writes no record. Only the current stage owner can use
+this workspace. Retirement drops the prompt views after the Worker and
+output consumers drain, so the next session can reuse the buffers.
 
 ## Configuration
 

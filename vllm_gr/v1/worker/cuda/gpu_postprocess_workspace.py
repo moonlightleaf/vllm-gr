@@ -285,16 +285,19 @@ def initialize_beam_postprocess_workspaces(
     enable_radix_topk = gr_cfg.enable_radix_topk
 
     context = getattr(runner, "_beam_context", None)
-    # The Beam context is created later, on the first admitted batch, with
-    # max_batch=max(SUPPORTED_BEAM_BATCH_SIZES); the workspace built here must
-    # match it or the stage runner rejects the session as incompatible.
-    default_max_batch = max(SUPPORTED_BEAM_BATCH_SIZES)
+    # Uniform models retain the protocol ceiling across allowed batch shapes.
+    # Hybrid models reserve only the admitted deployment capacity.
+    model_config = getattr(runner, "model_config", None)
+    default_max_batch = (
+        max(gr_cfg.deployment.beam_batch_sizes)
+        if getattr(model_config, "is_hybrid", False)
+        else max(SUPPORTED_BEAM_BATCH_SIZES)
+    )
     resolved_max_batch = (
         int(max_batch)
         if max_batch is not None
         else int(getattr(context, "max_batch", default_max_batch))
     )
-    model_config = getattr(runner, "model_config", None)
     dtype = getattr(model_config, "dtype", None)
     if not isinstance(dtype, torch.dtype):
         raise RuntimeError(
@@ -394,13 +397,18 @@ def make_load_model_with_beam_postprocess_workspace(original):
             from vllm_gr.v1.worker.cuda.slice_order_cache import prepare_slice_cache
 
             prepare_slice_cache(self)
+            reserved = workspace_pool.device_memory_bytes
+            if getattr(getattr(self, "model_config", None), "is_hybrid", False):
+                from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+                    reserve_hybrid_decode_storage,
+                )
+
+                reserved += reserve_hybrid_decode_storage(self)
             # The pool is allocated after native load_model has measured the
             # model weights, but before Worker memory profiling.  Treat its
             # device storage as model-owned memory so KV-cache capacity is not
             # computed from bytes that are already permanently resident.
-            self.model_memory_usage = int(getattr(self, "model_memory_usage", 0)) + int(
-                workspace_pool.device_memory_bytes
-            )
+            self.model_memory_usage = int(getattr(self, "model_memory_usage", 0)) + reserved
         return result
 
     setattr(

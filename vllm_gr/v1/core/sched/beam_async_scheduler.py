@@ -242,14 +242,19 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
-def _get_num_prefill_blocks_to_allocate(
-    manager: Any, request_id: str, num_prompt_tokens: int, num_computed_tokens: int
+def _get_num_hybrid_blocks_to_allocate(
+    manager: Any,
+    request_id: str,
+    num_prompt_tokens: int,
+    num_computed_tokens: int,
+    *,
+    lookahead: int,
 ) -> int:
-    # Each group has its own block size and allocation policy. A one-token
-    # generation ends in Prefill, so the full prompt is the entire reservation.
+    # Mirror allocate_slots at Prefill. Full attention reserves Decode lookahead,
+    # while the main-model length for native GDN state remains the prompt length.
     return manager.coordinator.get_num_blocks_to_allocate(
         request_id=request_id,
-        num_tokens=num_prompt_tokens,
+        num_tokens=num_prompt_tokens + lookahead,
         new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
         num_encoder_tokens=0,
         total_computed_tokens=num_computed_tokens,
@@ -282,8 +287,12 @@ def _first_prefill_cache_pins(
             if request_id in holding_ids:
                 for group in manager.get_blocks(request_id).blocks:
                     held_block_ids.update(block.block_id for block in group if not block.is_null)
-            new_blocks += _get_num_prefill_blocks_to_allocate(
-                manager, request_id, request.num_prompt_tokens, request.num_computed_tokens
+            new_blocks += _get_num_hybrid_blocks_to_allocate(
+                manager,
+                request_id,
+                request.num_prompt_tokens,
+                request.num_computed_tokens,
+                lookahead=owner.max_decode_steps,
             )
             prefill_tokens += max(0, request.num_prompt_tokens - request.num_computed_tokens)
             continue
@@ -719,6 +728,8 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         capacity.validate(request.beam_params)
     except ValueError as error:
         raise GRAdmissionError(str(error)) from error
+    # Prefill produces the first output token.
+    decode_steps = request.beam_params.max_tokens - 1
     manager = getattr(scheduler, "kv_cache_manager", None)
     if manager is not None:
         mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
@@ -729,14 +740,14 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         required_blocks = 0
         for engine_request in engine_requests:
             num_prompt_tokens = len(engine_request.prompt_token_ids)
-            extent = num_prompt_tokens + request.beam_params.max_tokens - 1
+            extent = num_prompt_tokens + decode_steps
             if extent >= manager.max_model_len:
                 raise GRAdmissionError(
                     "Asynchronous scheduling request exceeds the total native KV capacity"
                 )
             if mapping is not None:
-                required_blocks += _get_num_prefill_blocks_to_allocate(
-                    manager, engine_request.request_id, num_prompt_tokens, 0
+                required_blocks += _get_num_hybrid_blocks_to_allocate(
+                    manager, engine_request.request_id, num_prompt_tokens, 0, lookahead=decode_steps
                 )
             else:
                 required_blocks += (extent + block_size - 1) // block_size
@@ -766,9 +777,7 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
     return GRSessionState(
         session_id=session_id,
         request=request,
-        # The final Prefill invocation produces output token 0; the remaining
-        # max_tokens - 1 invocations are Decode stages.
-        max_decode_steps=max(0, request.beam_params.max_tokens - 1),
+        max_decode_steps=decode_steps,
         user_kv=user_kv,
     )
 

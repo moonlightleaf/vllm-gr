@@ -15,7 +15,7 @@ Native Worker internals remain version-specific and dynamically typed.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -67,8 +67,10 @@ class CudaStageHooks(ABC):
         attention: Any,
         slot_mappings: Any,
         capture: bool,
+        *,
+        layer_overrides: Mapping[str, Any] | None = None,
     ) -> torch.Tensor:
-        """Forward the supplied physical rows, preserving row order and device."""
+        """Preserve row order and device. Layer overrides apply only to this call."""
 
     @abstractmethod
     def prefill_logits(

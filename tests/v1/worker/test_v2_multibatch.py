@@ -145,7 +145,7 @@ def test_v2_retains_fixed_input_storage_after_model_length_shrinks() -> None:
         slots=torch.empty(rows),
         execution_mask=torch.empty(rows, dtype=torch.bool),
     )
-    group = SimpleNamespace(block_size=16)
+    group = SimpleNamespace(block_size=16, layer_names=["b", "a"])
     worker = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=4096),
         kv_cache_config=SimpleNamespace(kv_cache_groups=[group]),
@@ -166,6 +166,7 @@ def test_v2_retains_fixed_input_storage_after_model_length_shrinks() -> None:
 
     worker.model_config.max_model_len = 3072
     hooks.initialize_inputs(second, rows)
+    assert first.full_attention_layer_names == second.full_attention_layer_names == ("b", "a")
     assert first.inputs is second.inputs is inputs
     assert first.input_ids.data_ptr() == second.input_ids.data_ptr() == inputs.input_ids.data_ptr()
     assert len(second.input_ids) == rows
@@ -178,6 +179,72 @@ def test_v2_retains_fixed_input_storage_after_model_length_shrinks() -> None:
     worker.model_config.max_model_len = 4097
     with pytest.raises(RuntimeError, match="fixed input capacity changed"):
         hooks.initialize_inputs(second, rows)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+def test_v2_decode_layer_overrides_are_local_to_the_call() -> None:
+    from vllm.forward_context import get_forward_context
+
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
+
+    native, proxy = object(), object()
+    layers = {"fa": object(), "gdn": native}
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            static_forward_context=layers, fast_moe_cold_start=False
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=1, use_sequence_parallel_moe=False),
+    )
+    # Stale worker state must never select a different batch's GDN layers.
+    stale = Mock(layers={"gdn": object()})
+    worker = SimpleNamespace(vllm_config=config, _gr_gpu_stage_runner=SimpleNamespace(onela=stale))
+    positions = torch.arange(4)
+    batch = object.__new__(OneLABatch)
+    batch.layers = {"gdn": proxy}
+    batch.mrope_num_dims = 3
+    owner = SimpleNamespace(
+        input_ids=torch.arange(4),
+        positions=positions,
+        attention={},
+        slot_mappings={},
+        hooks=CudaStageHooksV2(worker),
+        onela=batch,
+    )
+    seen = []
+
+    def model(input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        seen.append(get_forward_context().no_compile_layers)
+        return positions
+
+    worker.model = model
+    expanded = GPUBeamStageRunner._forward_hidden(owner, False)
+    assert expanded.stride() == (0, 1) and expanded.shape == (3, 4)
+    assert expanded.data_ptr() == positions.data_ptr()
+    assert seen[0] == {"fa": layers["fa"], "gdn": proxy}
+    batch.mrope_num_dims = 0
+    assert batch.decode_positions(positions) is positions
+    owner.onela = None
+    assert GPUBeamStageRunner._forward_hidden(owner, False) is positions
+    assert seen[1] is layers and layers["gdn"] is native
+
+
+@pytest.mark.l2  # type: ignore[misc]
+def test_v2_onela_finish_requires_successful_decode() -> None:
+    from vllm_gr.v1.beam.dispatch import GRStageKind
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
+
+    stage = SimpleNamespace(kind=GRStageKind.DECODE, beam_params=SimpleNamespace(temperature=1))
+    dispatch = SimpleNamespace(entries=(SimpleNamespace(metadata=stage),))
+    owner = Mock(previous=None, pending=(dispatch, 0))
+    owner.admit.return_value = dispatch
+    owner.hooks.decode_logits.side_effect = [RuntimeError("failed projection"), None]
+    with pytest.raises(RuntimeError, match="failed projection"):
+        GPUBeamStageRunner.execute(owner, Mock(), Mock())
+    owner.onela.finish.assert_not_called()
+    # A sliced head publishes hidden states and returns None on success.
+    GPUBeamStageRunner.execute(owner, Mock(), Mock())
+    owner.onela.finish.assert_called_once_with()
 
 
 pytestmark = pytest.mark.cpu_test

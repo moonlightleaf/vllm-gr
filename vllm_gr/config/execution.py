@@ -52,21 +52,26 @@ def validate_gr_core_backend(config: Any) -> None:
         )
 
 
-def validate_prefill_only_config(config: Any) -> None:
-    """Check the portable single-step contract selected by the platform."""
+def _validate_hybrid_config(config: Any, execution_mode: BeamExecutionMode) -> None:
+    """Check the hybrid Beam contract selected by the platform."""
     gr = require_beam_config(config)
     if config.scheduler_config.disable_hybrid_kv_cache_manager is not False:
-        raise ValueError("Prefill-only Beam requires the hybrid KV cache manager")
+        raise ValueError("Hybrid Beam requires the hybrid KV cache manager")
+    if execution_mode == "prefill_only" and gr.beam_max_decode_steps != 1:
+        raise ValueError("Prefill-only Beam requires max_decode_steps=1")
+    if execution_mode == "hybrid_decode" and not 2 <= gr.beam_max_decode_steps <= 8:
+        raise ValueError("Hybrid Beam Decode requires max_decode_steps between 2 and 8")
+    if gr.beam_sid_stage_vocab:
+        raise ValueError("Hybrid Beam does not support sid_stage_vocab")
     deployment = gr.deployment
     if (
-        gr.beam_max_decode_steps != 1
-        or deployment.beam_batch_sizes != (1,)
+        deployment.beam_batch_sizes != (1,)
         or deployment.beam_width != (gr.beam_max_width,)
         or deployment.candidate_width != deployment.beam_width
         or configured_constraint_mode(gr) is not ConstraintMode.NONE
     ):
         raise ValueError(
-            "Prefill-only Beam requires beam_batch_sizes=[1], max_decode_steps=1, "
+            "Hybrid Beam requires beam_batch_sizes=[1], "
             "fixed candidate_width=beam_width and constraint_mode='none'"
         )
     if (
@@ -74,7 +79,7 @@ def validate_prefill_only_config(config: Any) -> None:
         or deployment.prefix_policy != "off"
         or gr.user_kv.enabled
     ):
-        raise ValueError("Prefill-only Beam does not support prefix caching or User KV")
+        raise ValueError("Hybrid Beam does not support prefix caching or User KV")
 
 
 def validate_gr_execution_runtime(
@@ -111,13 +116,13 @@ def validate_gr_execution_runtime(
         execution_mode = beam_limits(config).execution_mode
     if (
         is_hybrid
-        and execution_mode == "prefill_only"
+        and execution_mode in ("prefill_only", "hybrid_decode")
         and not getattr(model, "is_encoder_decoder", False)
     ):
-        validate_prefill_only_config(config)
+        _validate_hybrid_config(config, execution_mode)
     elif (
         is_hybrid
-        or execution_mode == "prefill_only"
+        or execution_mode in ("prefill_only", "hybrid_decode")
         or getattr(model, "is_encoder_decoder", False)
         or getattr(model, "is_multimodal_model", False)
     ):

@@ -51,7 +51,6 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
-    SUPPORTED_BEAM_BATCH_SIZES,
     BeamBatchFailure,
     BeamBatchResult,
 )
@@ -106,7 +105,13 @@ from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 METADATA_ABI = 1
 _UNCONSTRAINED_HEAD_LAYOUT_LOCK = Lock()
 CONTROL_CAPACITY = 2
-SUPPORTED_BATCH_SIZES = SUPPORTED_BEAM_BATCH_SIZES
+
+
+def _uniform_kv_group(worker: Any) -> Any:
+    groups = worker.kv_cache_config.kv_cache_groups
+    if len(groups) != 1:
+        raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
+    return groups[0]
 
 
 def _batch_finished(is_finished: torch.Tensor, error_code: torch.Tensor) -> torch.Tensor:
@@ -396,6 +401,7 @@ class _HeadLogits:
 
 
 if TYPE_CHECKING:
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
     from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
         StreamingConstrainedHead,
     )
@@ -490,6 +496,7 @@ class GPUBeamStageRunner:
             device=beam.state.device,
         )
         self.hooks: CudaStageHooks = hooks
+        self.onela: OneLABatch | None = None
         self.previous: GRStageMetadata | None = None
         self.pending: tuple[BeamDispatchExecution, int] | None = None
         # Facts proven once per session by ``get_stage_runner``; every Decode
@@ -565,6 +572,7 @@ class GPUBeamStageRunner:
         self.positions: torch.Tensor
         self.slots: torch.Tensor
         self.execution_mask: torch.Tensor
+        self.full_attention_layer_names: tuple[str, ...]
         self.hooks.initialize_inputs(self, rows)
         self.constraint_steps = beam.state.num_generated_tokens[:batch_size]
         w = beam.workspace
@@ -691,18 +699,20 @@ class GPUBeamStageRunner:
 
     def prepare_cpu(self, m: GRStageMetadata, slot: int) -> PreparedGRInputs:
         worker = self.worker
-        groups = worker.kv_cache_config.kv_cache_groups
-        if len(groups) != 1:
-            raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
+        if getattr(worker, "_gr_beam_kv_cache_mapping", None) is not None and (
+            self.onela is None or m.kv_blocks is None
+        ):
+            raise RuntimeError("Hybrid Decode requires Prefill state and full-attention blocks")
         if self.dynamic is not None:
             self.dynamic.activate(
-                BeamBatchExecutionView.from_stage_metadata(m).input_width, groups[0].block_size
+                BeamBatchExecutionView.from_stage_metadata(m).input_width,
+                _uniform_kv_group(worker).block_size,
             )
         if self.inputs is None:
             self.inputs = GRInputBuffers(
                 self.beam.state.beam_width,
                 worker.model_config.max_model_len,
-                groups[0].block_size,
+                _uniform_kv_group(worker).block_size,
                 self.beam.state.device,
                 max_batch=len(self.bindings),
             )
@@ -748,9 +758,7 @@ class GPUBeamStageRunner:
             num_heads=worker.model_config.get_num_attention_heads(worker.parallel_config),
             num_kv_heads=worker.model_config.get_num_kv_heads(worker.parallel_config),
         )
-        names = tuple(
-            name for group in worker.kv_cache_config.kv_cache_groups for name in group.layer_names
-        )
+        names = self.full_attention_layer_names
         self.attention = dict.fromkeys(names, self.metadata)
         self.slot_mappings = dict.fromkeys(names, self.slots)
 
@@ -769,6 +777,10 @@ class GPUBeamStageRunner:
                 "Asynchronous scheduling device binding does not match the prepared dispatch"
             )
         bind_device_inputs(prepared, self)
+        if self.onela is not None:
+            self.onela.prepare(
+                self.beam.state, self.execution_mask.view(1, -1), entry.metadata.decode_step
+            )
 
     def capture_forward(self) -> Any:
         """Return a captured candidate; startup publishes it after cleanup."""
@@ -889,6 +901,15 @@ class GPUBeamStageRunner:
         return logits
 
     def _forward_hidden(self, capture: bool) -> torch.Tensor:
+        if self.onela is not None:
+            return self.hooks.forward_hidden(
+                self.input_ids,
+                self.onela.decode_positions(self.positions),
+                self.attention,
+                self.slot_mappings,
+                capture,
+                layer_overrides=self.onela.layers,
+            )
         return self.hooks.forward_hidden(
             self.input_ids, self.positions, self.attention, self.slot_mappings, capture
         )
@@ -916,6 +937,13 @@ class GPUBeamStageRunner:
                 self.temperatures.fill_(m.beam_params.temperature)
                 self.prefixes.fill_(-1)
                 self.hidden = None
+                if (
+                    getattr(worker, "_gr_beam_kv_cache_mapping", None) is not None
+                    and m.beam_params.max_tokens > 1
+                ):
+                    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
+
+                    self.onela = OneLABatch.from_prefill(worker, scheduler_output, m)
                 self.logits = self.hooks.prefill_logits(original, scheduler_output, *args, **kwargs)
             else:
                 # Pure CPU work can run before the native Prefill staging fence.
@@ -932,6 +960,8 @@ class GPUBeamStageRunner:
                 self._bind_attention(m)
                 self.prepare_decode(entry)
                 self.logits = self.hooks.decode_logits(self)
+                if self.onela is not None:
+                    self.onela.finish()
         return None
 
     def sample(self, grammar_output: Any = None) -> AsyncGPUBeamOutput:
@@ -1196,6 +1226,7 @@ class GPUBeamStageRunner:
                 raise RuntimeError("GR release requires dispatch and output-consumer drain")
         torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.beam.end_session(consumer_done=consumer_done)
+        self.onela = None
         # Keep fixed-address graph storage for compatible, fully drained reuse.
         self.closed = True
         self.beam.session.context._gr_execution_owner = None
@@ -1366,12 +1397,11 @@ def get_stage_runner(
             or not unconstrained
             or backend is not None
             or m.kind is not GRStageKind.PREFILL
-            or m.beam_params.max_tokens != 1
             or len(m.request_ids) != 1
             or m.beam_params.dynamic_beam_widths is not None
             or m.beam_params.per_parent_beam_widths is not None
         ):
-            raise ValueError("Hybrid GR requires single-request, single-step eager Prefill")
+            raise ValueError("Hybrid GR requires single-request fixed-width eager execution")
     else:
         groups = worker.kv_cache_config.kv_cache_groups
         if len(groups) != 1:
@@ -1422,8 +1452,11 @@ def get_stage_runner(
     elif trie_count > 1:
         raise ValueError("multi-trie execution requires the initial batch request")
     context = getattr(worker, "_beam_context", None)
-    if context is None:
-        context = create_beam_context(worker, cfg, max_batch=max(SUPPORTED_BATCH_SIZES))
+    if worker.model_config.is_hybrid and cfg.beam_max_decode_steps > 1:
+        if context is None or context is not getattr(worker, "_gr_hybrid_beam_context", None):
+            raise ValueError("Hybrid Beam Decode requires its preallocated attention context")
+    elif context is None:
+        context = create_beam_context(worker, cfg, max_batch=workspace.max_batch)
         worker._beam_context = context
     if (
         context.registry.num_active_sessions

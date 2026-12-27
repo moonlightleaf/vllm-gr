@@ -185,7 +185,7 @@ def make_patched_initialize_kv_cache_v2(original: Any) -> Any:
             from vllm_gr.v1.beam.admission import verify_hybrid_beam_limits
 
             model_spec = verify_hybrid_beam_limits(self.vllm_config)
-            validate_gr_execution_runtime(self.vllm_config, execution_mode="prefill_only")
+            validate_gr_execution_runtime(self.vllm_config)
         result = original(self, *args, **kwargs)
         if beam_enabled:
             from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (

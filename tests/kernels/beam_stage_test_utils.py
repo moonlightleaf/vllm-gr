@@ -148,7 +148,9 @@ def runtime(
         vllm_config=engine_config(**(gr_options or {})),
         _beam_sessions={"session-0": session},
         model_config=SimpleNamespace(max_model_len=64),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(block_size=16)]),
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(block_size=16, layer_names=["layer"])]
+        ),
         execute_model_state=None,
         postprocess_num_computed_tokens=Mock(),
         finish_requests=Mock(),

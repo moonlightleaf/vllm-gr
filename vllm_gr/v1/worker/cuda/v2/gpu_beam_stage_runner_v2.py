@@ -26,7 +26,7 @@ that surface onto the V2 ModelRunner
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, ClassVar
 
@@ -40,6 +40,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     BeamRequestBinding,
     GPUBeamStageRunner,
     _hidden_logits,
+    _uniform_kv_group,
     should_replay_decode_graph,
 )
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
@@ -63,14 +64,15 @@ class CudaStageHooksV2(CudaStageHooks):
         )
 
         worker, beam = self.worker, owner.beam
-        groups = worker.kv_cache_config.kv_cache_groups
+        # The owner and these bindings retire with the same native KV generation.
         mapping = getattr(worker, "_gr_beam_kv_cache_mapping", None)
         if mapping is not None:
             block_size = mapping.full_attention_block_size
-        elif len(groups) == 1:
-            block_size = groups[0].block_size
+            owner.full_attention_layer_names = mapping.full_attention_layer_names
         else:
-            raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
+            group = _uniform_kv_group(worker)
+            block_size = group.block_size
+            owner.full_attention_layer_names = tuple(group.layer_names)
         runtime = get_v2_runtime(worker)
         inputs = runtime.inputs
         if inputs is None:
@@ -191,9 +193,15 @@ class CudaStageHooksV2(CudaStageHooks):
         attention: Any,
         slot_mappings: Any,
         capture: bool,
+        *,
+        layer_overrides: Mapping[str, Any] | None = None,
     ) -> torch.Tensor:
         from vllm.config import CUDAGraphMode
-        from vllm.forward_context import BatchDescriptor, set_forward_context
+        from vllm.forward_context import (
+            BatchDescriptor,
+            get_forward_context,
+            set_forward_context,
+        )
 
         worker = self.worker
         # The V2 model is torch.compile'd (no _model_forward helper).  Capture
@@ -210,10 +218,10 @@ class CudaStageHooksV2(CudaStageHooks):
             batch_descriptor=BatchDescriptor(num_tokens=input_ids.numel(), uniform=True),
             slot_mapping=slot_mappings,
         ):
-            return worker.model(
-                input_ids=input_ids,
-                positions=positions,
-            )
+            if layer_overrides is not None:
+                context = get_forward_context()
+                context.no_compile_layers = {**context.no_compile_layers, **layer_overrides}
+            return worker.model(input_ids=input_ids, positions=positions)
 
     def prefill_logits(
         self, original: Callable[..., Any], scheduler_output: Any, *args: Any, **kwargs: Any

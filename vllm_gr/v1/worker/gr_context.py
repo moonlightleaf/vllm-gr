@@ -89,7 +89,13 @@ def get_beam_graph_runtime_stats(worker: Any) -> dict[str, Any]:
 
 
 def _create_beam_context(
-    runner: Any, gr_cfg: Any, max_batch: int = 1, *, context_cls: type, **context_options: Any
+    runner: Any,
+    gr_cfg: Any,
+    max_batch: int = 1,
+    *,
+    context_cls: type,
+    num_full_attention_layers: int | None = None,
+    **context_options: Any,
 ) -> Any:
     """Construct the explicitly selected context with model + GRConfig geometry.
 
@@ -108,6 +114,8 @@ def _create_beam_context(
             None — callers must guard before reaching this function.
         max_batch: Maximum concurrent beam search sessions.
         context_cls: Concrete implementation selected by the caller.
+        num_full_attention_layers: Explicit pool count when reserving a hybrid
+            model's full-attention storage before native KV groups exist.
         context_options: Implementation-owned options, forwarded without device inference.
 
     Returns:
@@ -123,7 +131,13 @@ def _create_beam_context(
         )
     model_config = runner.model_config
     parallel_config = runner.parallel_config
-    mapping = getattr(runner, "_gr_beam_kv_cache_mapping", None)
+    if num_full_attention_layers is None:
+        mapping = getattr(runner, "_gr_beam_kv_cache_mapping", None)
+        num_full_attention_layers = (
+            len(mapping.full_attention_layer_names)
+            if mapping is not None
+            else model_config.get_num_layers(parallel_config)
+        )
 
     return context_cls(
         max_batch=max_batch,
@@ -131,12 +145,7 @@ def _create_beam_context(
         num_kv_heads=model_config.get_num_kv_heads(parallel_config),
         max_decode_steps=int(gr_cfg.beam_max_decode_steps),
         head_dim=model_config.get_head_size(),
-        # Linear attention retains its native recurrent state, without a Beam pool.
-        num_layers=(
-            len(mapping.full_attention_layer_names)
-            if mapping is not None
-            else model_config.get_num_layers(parallel_config)
-        ),
+        num_layers=num_full_attention_layers,
         device=runner.device,
         dtype=model_config.dtype,
         **context_options,

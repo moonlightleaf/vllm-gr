@@ -73,6 +73,79 @@ def test_postprocess_workspace_load_wrapper_accounts_device_memory(
     assert runner.model_memory_usage == 137
 
 
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("budget", [1, 2, 3, 8])  # type: ignore[misc]
+def test_onela_workspace_accounts_only_consumed_steps(
+    monkeypatch: pytest.MonkeyPatch, moe: bool, budget: int
+) -> None:
+    from tests.helpers.qwen35_kv import qwen35_model_config
+    from vllm_gr.config import GRConfig
+
+    model = qwen35_model_config(moe=moe)
+    width = 4
+    text = model.hf_text_config
+    model.get_num_kv_heads = lambda _: text.num_key_value_heads
+    model.get_head_size = lambda: text.head_dim
+    pool = workspace_support.BeamPostprocessWorkspacePool()
+    pool.add(
+        workspace_support.BeamPostprocessWorkspace.allocate(
+            max_batch=1,
+            beam_width=width,
+            top_k=width,
+            max_decode_steps=budget,
+            device="cpu",
+            logits_dtype=model.dtype,
+        )
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        parallel_config=None,
+        model_config=model,
+        _beam_postprocess_workspaces=pool,
+        vllm_config=worker_config(
+            GRConfig(
+                beam_worker_decision=True,
+                beam_max_width=width,
+                beam_max_decode_steps=budget,
+                enable_short_suffix_attention=False,
+            )
+        ),
+        model_memory_usage=100,
+    )
+    monkeypatch.setattr(
+        workspace_support,
+        "initialize_beam_postprocess_workspaces",
+        lambda _: pool,
+    )
+    load = workspace_support.make_load_model_with_beam_postprocess_workspace(lambda _: None)
+    load(runner)
+    assert not hasattr(runner, "_beam_context")
+    if budget == 1:
+        assert not hasattr(runner, "_gr_hybrid_beam_context")
+        assert runner.model_memory_usage == 100 + pool.device_memory_bytes
+        assert not hasattr(runner, "_gr_onela_workspace")
+        return
+    hk, hv = text.linear_num_key_heads, text.linear_num_value_heads
+    k, v = text.linear_key_head_dim, text.linear_value_head_dim
+    layers = text.layer_types.count("linear_attention")
+    record_bytes = 2 * (2 * hk * k + hv * v) + 4 * (hv + hv * v + hk * k)
+    # One int32 path and one bool mask per input, shared by every layer.
+    expected = (budget - 2) * width * (layers * record_bytes + 5)
+    storage = runner._gr_onela_workspace
+    assert len(storage.history) == layers
+    assert storage.history[0].key.shape == (budget - 2, 1, width, hk, k)
+    assert storage.history[0].delta.shape == (budget - 2, 1, width, hv, v)
+    assert storage.device_memory_bytes == expected
+    context = runner._gr_hybrid_beam_context
+    fa_layers = text.layer_types.count("full_attention")
+    assert len(context.pools) == fa_layers
+    # Per-layer K/V and reorder scratch, one packed pair, two pointer tables,
+    # the step scalar and the three decision tensors.
+    pair = 2 * width * text.num_key_value_heads * budget * text.head_dim * 2
+    fa_bytes = (2 * fa_layers + 1) * pair + 16 * fa_layers + 4 + width * (budget + 2) * 4
+    assert runner.model_memory_usage == 100 + pool.device_memory_bytes + expected + fa_bytes
+
+
 def test_postprocess_workspace_initializer_is_noop_off_cuda() -> None:
     runner = SimpleNamespace(device=torch.device("cpu"))
     assert workspace_support.initialize_beam_postprocess_workspaces(runner) is None

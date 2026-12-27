@@ -53,8 +53,11 @@ def _supports_hybrid_beam(model_spec: BeamModelSpec) -> bool:
     return has_gdn and len(full_attention_shapes) == 1
 
 
-def validate_cuda_hybrid_beam_config(vllm_config: VllmConfig) -> None:
+def _cuda_hybrid_execution_mode(
+    vllm_config: VllmConfig, model_spec: BeamModelSpec
+) -> BeamExecutionMode:
     from vllm_gr.config import GRAttentionBackend, GRConfig
+    from vllm_gr.models.beam_model_spec import GDNLayerSpec
 
     gr = GRConfig.from_vllm_config(vllm_config)
     if (
@@ -84,6 +87,14 @@ def validate_cuda_hybrid_beam_config(vllm_config: VllmConfig) -> None:
         or gr.deployment.dense_prefill != "off"
     ):
         raise ValueError("CUDA hybrid Beam does not support graphs or dense prefill")
+    if gr.beam_max_decode_steps == 1:
+        return "prefill_only"
+    if any(
+        isinstance(layer, GDNLayerSpec) and layer.conv_kernel_size != 4
+        for layer in model_spec.layers
+    ):
+        raise ValueError("CUDA hybrid Beam Decode requires four-tap GDN convolution")
+    return "hybrid_decode"
 
 
 class CudaGRPlatform(GRPlatform, CudaPlatform):
@@ -110,8 +121,7 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
     ) -> BeamExecutionMode | None:
         if not _supports_hybrid_beam(model_spec):
             return None
-        validate_cuda_hybrid_beam_config(vllm_config)
-        return "prefill_only"
+        return _cuda_hybrid_execution_mode(vllm_config, model_spec)
 
     def check_environment(self) -> dict[str, str]:
         from ..compat import check_vllm_runtime

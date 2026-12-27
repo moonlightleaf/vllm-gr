@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Exercise Qwen3.5 prefill admission before any worker or cache allocation."""
+"""Exercise Qwen3.5 hybrid Beam admission before any worker or cache allocation."""
 
 import json
 from dataclasses import asdict
@@ -214,7 +214,8 @@ def test_reject_unsupported_runtime(
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("field", "value", "error"),
     [
-        ("max_decode_steps", 2, "max_decode_steps"),
+        ("max_decode_steps", 9, "max_decode_steps"),
+        ("sid_stage_vocab", True, "sid_stage_vocab"),
         ("beam_batch_sizes", [1, 2], "beam_batch_sizes"),
         ("beam_graph_enabled", True, "graphs"),
         ("prefill_graph_enabled", True, "graphs"),
@@ -227,6 +228,15 @@ def test_reject_unsupported_deployment(
 ) -> None:
     config = _config(monkeypatch, deployment={field: value})
     with pytest.raises(ValueError, match=error):
+        validate_gr_execution_config(config)
+
+
+def test_reject_hybrid_decode_candidate_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(
+        monkeypatch,
+        deployment={"max_decode_steps": 3, "beam_width": [4, 4, 4], "candidate_width": [4, 8, 8]},
+    )
+    with pytest.raises(ValueError, match="candidate_width"):
         validate_gr_execution_config(config)
 
 
@@ -266,19 +276,24 @@ def test_only_explicit_platform_support_allows_hybrid_beam(
 
 
 @pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
-def test_remote_frontend_uses_published_mode(monkeypatch: pytest.MonkeyPatch, moe: bool) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("max_steps", "mode"), [(1, "prefill_only"), (3, "hybrid_decode")]
+)
+def test_remote_frontend_uses_published_mode(
+    monkeypatch: pytest.MonkeyPatch, moe: bool, max_steps: int, mode: str
+) -> None:
     from vllm_gr.entrypoints.beam_search.input_processor import _validate_request
 
-    config = _config(monkeypatch, moe=moe)
+    config = _config(monkeypatch, moe=moe, deployment={"max_decode_steps": max_steps})
     limits = get_local_beam_limits(config, CudaGRPlatform())
     config.additional_config["vllm_gr_limits"] = json.loads(json.dumps(asdict(limits)))
-    assert beam_limits(config).execution_mode == "prefill_only"
+    assert beam_limits(config).execution_mode == mode
 
     def unavailable() -> None:
         raise AssertionError("the remote frontend must not discover a device plugin")
 
     monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", unavailable)
-    _validate_request(make_batch_request(1), config)
+    _validate_request(make_batch_request(max_steps), config)
 
 
 @pytest.mark.parametrize("field", ["platform_class", "execution_mode"])  # type: ignore[misc]
@@ -308,20 +323,25 @@ def test_old_snapshot_only_works_for_uniform_models(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "overrides",
+    ("max_steps", "overrides"),
     [
-        {"dynamic_beam_widths": (2,)},
-        {"dynamic_beam_widths": (4,)},
-        {"per_parent_beam_widths": (4,)},
-        {"candidate_width": 8},
-        {"beam_width": 8},
+        (1, {"dynamic_beam_widths": (2,)}),
+        (1, {"dynamic_beam_widths": (4,)}),
+        (1, {"per_parent_beam_widths": (4,)}),
+        (1, {"candidate_width": 8}),
+        (1, {"beam_width": 8}),
+        (3, {"dynamic_beam_widths": (4, 2, 2)}),
+        (3, {"dynamic_beam_widths": (4, 4, 4)}),
+        (3, {"per_parent_beam_widths": (4, 4, 4)}),
+        (3, {"candidate_width": 8}),
+        (3, {"beam_width": 8}),
     ],
 )
-def test_prefill_only_checks_actual_search_width(
-    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any]
+def test_hybrid_checks_actual_search_width(
+    monkeypatch: pytest.MonkeyPatch, max_steps: int, overrides: dict[str, Any]
 ) -> None:
-    config = _config(monkeypatch)
-    request = make_batch_request(1)
+    config = _config(monkeypatch, deployment={"max_decode_steps": max_steps})
+    request = make_batch_request(max_steps)
     request = replace(
         request, output_options=replace(request.output_options, num_return_sequences=2)
     )
@@ -332,9 +352,12 @@ def test_prefill_only_checks_actual_search_width(
         )
 
 
-def test_prefill_only_rejects_user_kv_before_registration(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = _config(monkeypatch)
-    request = make_batch_request(1)
+@pytest.mark.parametrize("max_steps", [1, 3])  # type: ignore[misc]
+def test_hybrid_rejects_user_kv_before_registration(
+    monkeypatch: pytest.MonkeyPatch, max_steps: int
+) -> None:
+    config = _config(monkeypatch, deployment={"max_decode_steps": max_steps})
+    request = make_batch_request(max_steps)
     sampling_params = request.items[0].request.sampling_params
     assert sampling_params is not None
     sampling_params.extra_args = {"user_kv": {}}
@@ -343,13 +366,20 @@ def test_prefill_only_rejects_user_kv_before_registration(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
-def test_driver_selects_mode_before_publication(monkeypatch: pytest.MonkeyPatch, moe: bool) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("max_steps", "mode"), [(1, "prefill_only"), (2, "hybrid_decode"), (8, "hybrid_decode")]
+)
+def test_driver_selects_mode_before_publication(
+    monkeypatch: pytest.MonkeyPatch, moe: bool, max_steps: int, mode: str
+) -> None:
     from vllm.config.compilation import CompilationMode
 
     from vllm_gr.config.scheduler import GR_ASYNC_SCHEDULER
     from vllm_gr.engine import arg_utils
 
-    config = _config(monkeypatch, moe=moe, deployment={"worker_decision": None})
+    config = _config(
+        monkeypatch, moe=moe, deployment={"worker_decision": None, "max_decode_steps": max_steps}
+    )
     args = SimpleNamespace(additional_config=config.additional_config.copy())
     config.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
     config.additional_config["vllm_gr_limits"] = {"execution_mode": "obsolete"}
@@ -358,5 +388,29 @@ def test_driver_selects_mode_before_publication(monkeypatch: pytest.MonkeyPatch,
     engine_config = arg_utils.create_engine_config(args)
     assert GRConfig.from_vllm_config(engine_config).beam_worker_decision is True
     assert engine_config.scheduler_config.scheduler_cls == GR_ASYNC_SCHEDULER
-    assert engine_config.additional_config["vllm_gr_limits"]["execution_mode"] == "prefill_only"
+    assert engine_config.additional_config["vllm_gr_limits"]["execution_mode"] == mode
     verify_hybrid_beam_limits(engine_config)
+
+
+def test_hybrid_decode_request_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(monkeypatch, deployment={"max_decode_steps": 8})
+    limits = get_local_beam_limits(config, CudaGRPlatform())
+    config.additional_config["vllm_gr_limits"] = json.loads(json.dumps(asdict(limits)))
+    assert beam_limits(config).execution_mode == "hybrid_decode"
+    validate_gr_execution_config(config)
+    for steps in range(1, 9):
+        validate_gr_request(make_batch_request(steps), config=config)
+    with pytest.raises(ValueError, match="Decode steps"):
+        validate_gr_request(make_batch_request(9), config=config)
+    with pytest.raises(ValueError, match="max_decode_steps"):
+        validate_gr_execution_config(config, execution_mode="prefill_only")
+
+
+def test_only_decode_requires_four_tap_gdn(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(monkeypatch)
+    config.model_config.hf_text_config.linear_conv_kernel_dim = 3
+    validate_gr_execution_config(config)
+    config = _config(monkeypatch, deployment={"max_decode_steps": 2})
+    config.model_config.hf_text_config.linear_conv_kernel_dim = 3
+    with pytest.raises(ValueError, match="hybrid Beam"):
+        validate_gr_execution_config(config)

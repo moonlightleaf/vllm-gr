@@ -13,6 +13,7 @@ import torch
 
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+    close_v2_model_runtime,
     close_v2_runtime,
     get_v2_runtime,
 )
@@ -134,6 +135,7 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
     owner.control_busy = [False]
     owner.control_lock = Lock()
     owner.closed = False
+    owner.onela = object()
     owner.terminal_release_requested = True
     owner.terminal_cleanup_pending = False
     owner.final_output = Mock()
@@ -160,7 +162,7 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
         result = pool.submit(owner.release_terminal_if_drained)
         try:
             assert entered.wait(10), "terminal consumer did not enter native cleanup"
-            assert owner.closed
+            assert owner.closed and owner.onela is None
             assert context._gr_execution_owner is None
             assert workspace.execution_owner is None
             with pytest.raises(RuntimeError, match="terminal native cleanup"):
@@ -185,6 +187,66 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
         close_v2_runtime(worker)
         graph.clear.assert_called_once_with()
         assert workspace.radix_graphs == {}
+
+
+def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() -> None:
+    from vllm_gr.models.beam_model_spec import BeamModelSpec, GDNLayerSpec
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch, OneLAWorkspace
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import (
+        make_patched_initialize_kv_cache_v2,
+    )
+
+    worker = _worker()
+    spec = BeamModelSpec(
+        "Qwen3_5ForCausalLM", "qwen3_5_text", False, (GDNLayerSpec(0, 1, 1, 8, 8, 4),)
+    )
+    storage = OneLAWorkspace(spec, 4, 3, torch.device("cpu"), max_batch=1)
+    worker.model_config = SimpleNamespace(mrope_num_dims=3)
+    worker._gr_onela_workspace = storage
+    layer = SimpleNamespace(conv1d=SimpleNamespace(weight=torch.empty(24, 1, 4)))
+    worker.compilation_config = SimpleNamespace(static_forward_context={"gdn": layer})
+    request = SimpleNamespace(req_id="r", block_ids=([2], [1]), prompt_len=7, num_computed_tokens=0)
+    output = SimpleNamespace(scheduled_new_reqs=[request], num_scheduled_tokens={"r": 7})
+    stage = SimpleNamespace(
+        request_ids=("r",), beam_params=SimpleNamespace(beam_width=4, max_tokens=3)
+    )
+
+    def bind_cache(runner: Any) -> None:
+        layer.kv_cache = (torch.empty(3, 3, 24, dtype=torch.bfloat16), torch.empty(3, 1, 8, 8))
+        runner._gr_beam_kv_cache_mapping = SimpleNamespace(
+            full_attention_group_id=0,
+            full_attention_layer_names=(),
+            groups=(object(), object()),
+            layers=(SimpleNamespace(layer_name="gdn", layer_idx=0, kv_cache_group_id=1),),
+        )
+
+    initialize = make_patched_initialize_kv_cache_v2(bind_cache)
+    initialize(worker)
+    owner = worker._gr_gpu_stage_runner
+    owner.closed = False
+    output.num_scheduled_tokens["r"] = 6
+    with pytest.raises(ValueError, match="complete prompt"):
+        OneLABatch.from_prefill(worker, output, stage)
+    output.num_scheduled_tokens["r"] = 7
+    request.block_ids = ([2], [0])
+    with pytest.raises(ValueError, match="non-null"):
+        OneLABatch.from_prefill(worker, output, stage)
+    request.block_ids = ([2], [1])
+    owner.onela = OneLABatch.from_prefill(worker, output, stage)
+    old = owner.onela.layers["gdn"]
+    with pytest.raises(RuntimeError, match="drain"):
+        initialize(worker)
+    assert old.state.data_ptr() == layer.kv_cache[1][1].data_ptr()
+    owner.closed, owner.onela = True, None
+    initialize(worker)
+    assert not hasattr(worker, "_gr_gpu_stage_runner")
+    assert worker._gr_onela_workspace is storage
+    current = OneLABatch(worker, request, 4, 2).layers["gdn"]
+    assert current.state.data_ptr() == layer.kv_cache[1][1].data_ptr() != old.state.data_ptr()
+    assert current.conv.data_ptr() == layer.kv_cache[0][1].data_ptr() != old.conv.data_ptr()
+    assert current.records.raw.size(0) == 0
+    close_v2_model_runtime(worker)
+    assert not hasattr(worker, "_gr_onela_workspace")
 
 
 def test_cleanup_releases_generation_and_receipt_without_releasing_model_resources() -> None:

@@ -202,6 +202,7 @@ def test_qwen35_prefill_keeps_native_gdn_and_uses_full_attention_kv(qwen35_worke
     ):
         owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
     assert owner.inputs.block_size == 16
+    assert owner.full_attention_layer_names == mapping.full_attention_layer_names
     assert len(worker._beam_context.pools) == num_full_attention_layers
 
     hidden = torch.zeros((1, text.hidden_size), dtype=torch.bfloat16, device=worker.device)
@@ -881,9 +882,6 @@ def test_workspace_bounds_and_exclusive_shared_scratch():
 def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     owner = runtime()
     owner.metadata = None
-    owner.worker.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(layer_names=["layer"], block_size=16)]
-    )
     owner.worker.parallel_config = SimpleNamespace()
     owner.worker.model_config = SimpleNamespace(
         max_model_len=64, get_num_attention_heads=lambda _: 1, get_num_kv_heads=lambda _: 1
@@ -1550,3 +1548,80 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
     hp.close_head_slice_workspace(runner)
     restored = SliceOrderCache(head._gr_slice_cache.directory)
     assert restored.lookup((0, 1, 1, 32768, 16384)) == 1
+
+
+@pytest.fixture
+def hybrid_decode_worker(qwen35_worker):
+    from tests.helpers.gr_config import update_worker_config
+    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
+        make_load_model_with_beam_postprocess_workspace,
+    )
+
+    worker = qwen35_worker
+    del worker._beam_postprocess_workspaces
+    update_worker_config(worker, beam_max_decode_steps=3)
+    for name, layer in worker.compilation_config.static_forward_context.items():
+        if name.endswith(".linear_attn"):
+            layer.activation = "silu"
+            layer.gqa_interleaved_layout = False
+            layer.beta_scale = 1.0
+    load = make_load_model_with_beam_postprocess_workspace(lambda _: None)
+    load(worker)
+    return worker
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_hybrid_decode_rebinds_the_preallocated_pools(hybrid_decode_worker):
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+        close_v2_model_runtime,
+        close_v2_runtime,
+    )
+
+    worker = hybrid_decode_worker
+    context, storage = worker._gr_hybrid_beam_context, worker._gr_onela_workspace
+    assert context.max_batch == storage.max_batch == 1
+    assert not hasattr(worker, "_beam_context")
+    _initialize_beam_cache(worker, is_profiling=True)
+    assert worker._beam_context is context
+    close_v2_runtime(worker)
+    assert not hasattr(worker, "_beam_context")
+    _initialize_beam_cache(worker)
+    assert worker._beam_context is context and worker._gr_onela_workspace is storage
+    scheduled = dispatch(metadata(n=3))
+    for invalid in (None, object()):
+        worker._beam_context = invalid
+        with pytest.raises(ValueError, match="preallocated"):
+            get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+    worker._beam_context = context
+    owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+    assert owner.beam.session.context is context
+    done = torch.Event()
+    done.record()
+    owner.release(owner.binding, consumer_done=done)
+    close_v2_model_runtime(worker)
+    assert not hasattr(worker, "_gr_hybrid_beam_context")
+    assert not hasattr(worker, "_gr_onela_workspace")
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("failure", ["storage", "pool", "layers", "budget", "projection"])
+def test_hybrid_decode_requires_valid_resources_before_binding(hybrid_decode_worker, failure):
+    worker = hybrid_decode_worker
+    layers = worker.compilation_config.static_forward_context
+    if failure == "storage":
+        del worker._gr_onela_workspace
+    elif failure == "pool":
+        del worker._gr_hybrid_beam_context
+    elif failure == "layers":
+        worker._gr_hybrid_beam_context.pools.pop()
+    elif failure == "budget":
+        worker._gr_hybrid_beam_context.max_decode_steps -= 1
+    else:
+        layers["model.layers.0.linear_attn"].beta_scale = 2.0
+    with pytest.raises(ValueError, match="Hybrid Beam|OneLA"):
+        _initialize_beam_cache(worker)
+    assert not hasattr(worker, "_gr_beam_kv_cache_mapping")
+    assert not hasattr(worker, "_beam_context")
+    assert all(not hasattr(layer, "_beam_pool_index") for layer in layers.values())

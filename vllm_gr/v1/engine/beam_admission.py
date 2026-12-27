@@ -61,20 +61,20 @@ def _reject_candidate_width_below_dynamic_schedule(
             )
 
 
-def _validate_prefill_only_request(request: BeamBatchRequest, gr_config: GRConfig) -> None:
+def _validate_hybrid_request(request: BeamBatchRequest, gr_config: GRConfig) -> None:
     params = request.beam_params
-    if len(request.items) != 1 or params.max_tokens != 1:
-        raise ValueError("Prefill-only Beam requires a single text prompt and one output token")
+    if len(request.items) != 1:
+        raise ValueError("Hybrid Beam requires a single text prompt")
     if (
         params.beam_width != gr_config.beam_max_width
         or params.candidate_width not in (None, params.beam_width)
         or params.dynamic_beam_widths is not None
         or params.per_parent_beam_widths is not None
     ):
-        raise ValueError("Prefill-only Beam requires fixed beam_width and candidate_width")
+        raise ValueError("Hybrid Beam requires fixed beam_width and candidate_width")
     sampling_params = request.items[0].request.sampling_params
     if USER_KV_EXTRA_ARG in (getattr(sampling_params, "extra_args", None) or {}):
-        raise ValueError("Prefill-only Beam does not support User KV")
+        raise ValueError("Hybrid Beam does not support User KV")
 
 
 def validate_gr_submission_route(request: BeamBatchRequest, config: Any) -> None:
@@ -98,8 +98,8 @@ def validate_gr_request(
         validate_gr_generation_budget(gr_config, request.beam_params.max_tokens)
         _reject_candidate_width_below_dynamic_schedule(gr_config, request.beam_params)
         limits = beam_limits(config)
-        if limits.execution_mode == "prefill_only":
-            _validate_prefill_only_request(request, gr_config)
+        if limits.execution_mode in ("prefill_only", "hybrid_decode"):
+            _validate_hybrid_request(request, gr_config)
         validate_beam_batch(request, limits)
 
 

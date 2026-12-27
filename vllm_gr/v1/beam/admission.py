@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from vllm_gr.platforms.interface import GRPlatform
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
-BeamExecutionMode = Literal["default", "prefill_only"]
+BeamExecutionMode = Literal["default", "prefill_only", "hybrid_decode"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +65,7 @@ class BeamLimits:
             or type(self.supports_sid_stage_vocab) is not bool
         ):
             raise ValueError("Invalid Beam admission capabilities")
-        if self.execution_mode not in ("default", "prefill_only"):
+        if self.execution_mode not in ("default", "prefill_only", "hybrid_decode"):
             raise ValueError("Invalid Beam admission execution_mode")
         if self.runner_generation not in ("v1", "v2"):
             raise ValueError("Invalid Beam admission runner_generation")
@@ -104,7 +104,7 @@ def _get_hybrid_beam_limits(config: Any, platform: GRPlatform) -> tuple[BeamLimi
 
     model_spec = get_beam_model_spec(config.model_config)
     execution_mode = platform.get_hybrid_beam_execution_mode(config, model_spec)
-    if execution_mode != "prefill_only":
+    if execution_mode not in ("prefill_only", "hybrid_decode"):
         raise ValueError(
             f"{platform.backend_id} does not support hybrid Beam for {model_spec.architecture} "
             "with this model configuration"
@@ -211,7 +211,7 @@ def validate_gr_device_config(
     elif limits.execution_mode == "default" or "vllm_gr_limits" not in (
         getattr(config, "additional_config", None) or {}
     ):
-        # A prefill-only frontend may have no device plugin. EngineCore
+        # A hybrid Beam frontend may have no device plugin. EngineCore
         # applies its bound request validator independently of the frontend.
         from vllm_gr.platforms import get_current_gr_platform
 

@@ -138,16 +138,17 @@ For hybrid Beam models, [get_beam_model_spec](../../../vllm_gr/models/__init__.p
 describes the decoder layers independently of the device. The selected
 platform must opt in via `get_hybrid_beam_execution_mode`. A platform returning
 `None` rejects the model even when it shares a device type or a Worker with a
-supported platform. CUDA V2 admits [Qwen3.5 dense and MoE text decoders](../../configuration/README.md#qwen35-text-prefill-on-cuda)
-by checking the layer capabilities required for eager single-rank prefill.
+supported platform. CUDA V2 admits [Qwen3.5 dense and MoE text decoders](../../configuration/README.md#qwen35-text-beam-search-on-cuda)
+by checking the layer capabilities required for eager single-rank execution.
 The Beam pools require uniform full-attention head counts and head size.
 The native GDN layers keep their own state dimensions. vLLM selects the
 dense MLP or sparse experts independently of the attention type.
 
 The derived `execution_mode` defaults to `default` for existing uniform
-decoders. A hybrid decoder currently requires `prefill_only`. Its frontend
-validates the single-step contract from the snapshot without discovering a
-local device. EngineCore and the Worker recheck the local platform and mode.
+decoders. CUDA selects `prefill_only` for a single output token and
+`hybrid_decode` for a deployment budget of two to eight. The frontend
+validates the fixed-width, single-request contract from the snapshot
+without discovering a local device. EngineCore and the Worker recheck the local platform and mode.
 The Worker validates the actual cache tensors during KV initialization.
 The native Worker consumes `SchedulerOutput` block IDs by group position.
 At startup the Scheduler and Worker must agree on the ordered cache groups,
