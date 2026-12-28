@@ -200,15 +200,19 @@ def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() ->
     spec = BeamModelSpec(
         "Qwen3_5ForCausalLM", "qwen3_5_text", False, (GDNLayerSpec(0, 1, 1, 8, 8, 4),)
     )
-    storage = OneLAWorkspace(spec, 4, 3, torch.device("cpu"), max_batch=1)
+    storage = OneLAWorkspace(spec, 4, 3, torch.device("cpu"), batch_sizes=(1, 2))
     worker.model_config = SimpleNamespace(mrope_num_dims=3)
     worker._gr_onela_workspace = storage
+    worker.kv_cache_config = SimpleNamespace(num_blocks=3)
     layer = SimpleNamespace(conv1d=SimpleNamespace(weight=torch.empty(24, 1, 4)))
     worker.compilation_config = SimpleNamespace(static_forward_context={"gdn": layer})
     request = SimpleNamespace(req_id="r", block_ids=([2], [1]), prompt_len=7, num_computed_tokens=0)
-    output = SimpleNamespace(scheduled_new_reqs=[request], num_scheduled_tokens={"r": 7})
+    other = SimpleNamespace(req_id="s", block_ids=([1], [2]), prompt_len=3, num_computed_tokens=0)
+    output = SimpleNamespace(
+        scheduled_new_reqs=[other, request], num_scheduled_tokens={"r": 7, "s": 3}
+    )
     stage = SimpleNamespace(
-        request_ids=("r",), beam_params=SimpleNamespace(beam_width=4, max_tokens=3)
+        request_ids=("r", "s"), beam_params=SimpleNamespace(beam_width=4, max_tokens=3)
     )
 
     def bind_cache(runner: Any) -> None:
@@ -236,15 +240,26 @@ def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() ->
     old = owner.onela.layers["gdn"]
     with pytest.raises(RuntimeError, match="drain"):
         initialize(worker)
-    assert old.state.data_ptr() == layer.kv_cache[1][1].data_ptr()
+    assert old.prompt_slots.tolist() == [1, 2]
+    assert old.state.data_ptr() == layer.kv_cache[1].data_ptr()
     owner.closed, owner.onela = True, None
     initialize(worker)
     assert not hasattr(worker, "_gr_gpu_stage_runner")
     assert worker._gr_onela_workspace is storage
-    current = OneLABatch(worker, request, 4, 2).layers["gdn"]
-    assert current.state.data_ptr() == layer.kv_cache[1][1].data_ptr() != old.state.data_ptr()
-    assert current.conv.data_ptr() == layer.kv_cache[0][1].data_ptr() != old.conv.data_ptr()
+    request.block_ids = ([2], [2])
+    current = OneLABatch(worker, [request], 4, 2).layers["gdn"]
+    assert current.prompt_slots.data_ptr() == storage.prompt_slots.data_ptr()
+    assert current.prompt_slots.tolist() == [2]
+    assert current.state.data_ptr() == layer.kv_cache[1].data_ptr() != old.state.data_ptr()
+    assert current.conv.data_ptr() == layer.kv_cache[0].data_ptr() != old.conv.data_ptr()
     assert current.records.raw.size(0) == 0
+    other.block_ids = ([1], [1])
+    rebound = OneLABatch.from_prefill(worker, output, stage)
+    assert rebound.step == 0
+    assert rebound.layers["gdn"].pending is None
+    assert rebound.layers["gdn"].records is old.records
+    assert rebound.layers["gdn"].state is current.state
+    assert rebound.layers["gdn"].prompt_slots.tolist() == [2, 1]
     close_v2_model_runtime(worker)
     assert not hasattr(worker, "_gr_onela_workspace")
 

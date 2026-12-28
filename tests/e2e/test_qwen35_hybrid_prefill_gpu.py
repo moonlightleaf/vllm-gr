@@ -35,6 +35,13 @@ def _prompts(block_size: int) -> list[list[int]]:
     return [[4, 5], *(list(range(n)) for n in lengths), [4, 5]]
 
 
+def _prompt_batches(block_size: int) -> list[list[list[int]]]:
+    batches = [[ids] for ids in _prompts(block_size)]
+    # Exercise mixed lengths in a single Prefill before reusing the short prompt.
+    batches.insert(-1, [list(range(block_size + 1)), [4, 5]])
+    return batches
+
+
 def _full_attention_block_size(llm: Any) -> int:
     from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
     from vllm.v1.kv_cache_interface import KVCacheSpecKind
@@ -50,38 +57,50 @@ def _full_attention_block_size(llm: Any) -> int:
     return int(block_size)
 
 
-def _check_block_table(metadata: Any, blocks: list[int], block_size: int, num_tokens: int) -> None:
-    assert metadata.num_actual_tokens == num_tokens
+def _check_block_table(
+    metadata: Any, blocks_by_row: list[list[int]], lengths: list[int], block_size: int
+) -> None:
+    assert metadata.num_actual_tokens == sum(lengths)
     assert metadata.block_size == block_size
-    assert len(blocks) == len(set(blocks)) == (num_tokens + block_size - 1) // block_size
-    assert metadata.block_table[0, : len(blocks)].tolist() == blocks
-    # Physical blocks need not be adjacent. Verify every write, including the
-    # last offset in one block and the first offset in the next.
-    expected = [blocks[i // block_size] * block_size + i % block_size for i in range(num_tokens)]
-    assert metadata.slot_mapping[:num_tokens].tolist() == expected
+    expected: list[int] = []
+    for row, (blocks, length) in enumerate(zip(blocks_by_row, lengths, strict=True)):
+        assert len(blocks) == len(set(blocks)) == (length + block_size - 1) // block_size
+        assert metadata.block_table[row, : len(blocks)].tolist() == blocks
+        # Native Prefill packs writes in row order, including nonadjacent pages.
+        expected.extend(
+            blocks[i // block_size] * block_size + i % block_size for i in range(length)
+        )
+    assert metadata.slot_mapping[: len(expected)].tolist() == expected
 
 
 def _check_prefill_cache(
-    mapping: Any, output: Any, metadata: dict[str, Any], num_tokens: int, block_size: int
+    mapping: Any, output: Any, metadata: dict[str, Any], native_ids: list[str], block_size: int
 ) -> None:
     from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 
-    (request,) = output.scheduled_new_reqs
     (stage,) = getattr(output, GR_STAGE_OUTPUT_ATTR).values()
+    by_id = {r.req_id: r for r in output.scheduled_new_reqs}
     assert mapping.full_attention_block_size == block_size
     full_id = mapping.full_attention_group_id
-    blocks = list(request.block_ids[full_id])
-    assert stage.kv_blocks == (tuple(blocks),)
+    assert stage.kv_blocks == tuple(tuple(by_id[k].block_ids[full_id]) for k in stage.request_ids)
+    # The native runner can sort by length independently of the caller's order.
+    requests = [by_id[k] for k in native_ids]
+    lengths = [r.prompt_len for r in requests]
+    blocks = [list(r.block_ids[full_id]) for r in requests]
     for layer in mapping.layers:
         group_id = layer.kv_cache_group_id
         attn = metadata[layer.layer_name]
         if group_id == full_id:
-            _check_block_table(attn, blocks, block_size, num_tokens)
+            _check_block_table(attn, blocks, lengths, block_size)
         else:
-            # Conv and SSM share a single slot per GDN group, even for long prompts.
-            (slot,) = request.block_ids[group_id]
-            assert attn.num_prefill_tokens == num_tokens
-            assert attn.prefill_state_indices[0].item() == slot
+            # Each prompt owns one slot per GDN group, even for long prompts.
+            slots = []
+            for request in requests:
+                (slot,) = request.block_ids[group_id]
+                slots.append(slot)
+            assert len(set(slots)) == len(requests)
+            assert attn.num_prefill_tokens == sum(lengths)
+            assert attn.prefill_state_indices[: len(slots)].tolist() == slots
 
 
 def _engine_args(model_env: str) -> dict[str, Any]:
@@ -95,7 +114,7 @@ def _engine_args(model_env: str) -> dict[str, Any]:
         enable_prefix_caching=False,
         enable_chunked_prefill=False,
         disable_hybrid_kv_cache_manager=False,
-        max_num_seqs=1,
+        max_num_seqs=2,
         max_num_batched_tokens=_MAX_MODEL_LEN,
         max_model_len=_MAX_MODEL_LEN,
         kv_cache_memory_bytes=1024**3,
@@ -118,16 +137,19 @@ def _run_native(model_env: str, path: Path) -> None:
         )
         block_size = _full_attention_block_size(llm)
         rows = []
-        for ids in _prompts(block_size):
-            (output,) = llm.generate([{"prompt_token_ids": ids}], params, use_tqdm=False)
-            (completion,) = output.outputs
-            assert completion.logprobs is not None
-            (raw,) = completion.logprobs
-            assert len(raw) == vocab_size
-            # vLLM returns a map keyed by token ID, in sampling order.
-            rows.append(
-                torch.tensor([raw[i].logprob for i in range(vocab_size)], dtype=torch.float32)
-            )
+        for prompts in _prompt_batches(block_size):
+            inputs = [{"prompt_token_ids": ids} for ids in prompts]
+            outputs = llm.generate(inputs, params, use_tqdm=False)
+            for ids, output in zip(prompts, outputs, strict=True):
+                assert output.prompt_token_ids == ids
+                (completion,) = output.outputs
+                assert completion.logprobs is not None
+                (raw,) = completion.logprobs
+                assert len(raw) == vocab_size
+                # vLLM returns a map keyed by token ID, in sampling order.
+                rows.append(
+                    torch.tensor([raw[i].logprob for i in range(vocab_size)], dtype=torch.float32)
+                )
         # Score the same stable token IDs with the native V2 sampler. CPU FP32
         # log_softmax can accumulate more than 1e-5 error over this vocabulary.
         logits = torch.stack(rows)
@@ -182,7 +204,7 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
         if not seen:
             attention.update(get_forward_context().attn_metadata)
         metadata = attention[layer.prefix]
-        assert metadata.num_prefills == 1 and metadata.num_decodes == 0
+        assert metadata.num_prefills == len(prompts) and metadata.num_decodes == 0
         seen.add(layer.prefix)
         return gdn(layer, *args, **kwargs)
 
@@ -190,14 +212,14 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
         beam_width=width, max_tokens=1, temperature=1.0, ignore_eos=True, length_penalty=1.0
     )
     block_size, reference, logprobs = torch.load(path, map_location="cpu", weights_only=True)
-    prompts = _prompts(block_size)
+    batches = _prompt_batches(block_size)
     with GRLLM(
         **_engine_args(model_env),
         attention_config={"backend": "CUSTOM"},
         gr=dict(
             beam_width=[width],
             candidate_width=[width],
-            beam_batch_sizes=[1],
+            beam_batch_sizes=[1, 2],
             max_decode_steps=1,
             constraint_mode="none",
             prefix_policy="off",
@@ -215,23 +237,35 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
         assert list(model_config.hf_text_config.layer_types) == layer_types
         with pytest.raises(ValueError, match="Decode steps"):
             llm.beam_search(
-                [{"prompt_token_ids": prompts[0]}],
+                [{"prompt_token_ids": batches[0][0]}],
                 BeamSearchParams(beam_width=width, max_tokens=2, ignore_eos=True),
             )
         assert not llm.llm_engine.has_unfinished_requests()
         runs = []
         errors = []
-        for ids, native, expected in zip(prompts, reference, logprobs, strict=True):
+        sizes = [len(batch) for batch in batches]
+        for prompts, native, expected in zip(
+            batches, reference.split(sizes), logprobs.split(sizes), strict=True
+        ):
             seen.clear()
             attention.clear()
             logits = []
             prefill = CudaStageHooksV2.prefill_logits
 
             def record(hooks: Any, original: Any, output: Any, *args: Any, **kwargs: Any) -> Any:
-                scores = prefill(hooks, original, output, *args, **kwargs)
-                _check_prefill_cache(
-                    hooks.worker._gr_beam_kv_cache_mapping, output, attention, len(ids), block_size
-                )
+                def capture(worker: Any, *a: Any, **kw: Any) -> Any:
+                    result = original(worker, *a, **kw)
+                    _check_prefill_cache(
+                        worker._gr_beam_kv_cache_mapping,
+                        output,
+                        attention,
+                        worker.execute_model_state.input_batch.req_ids,
+                        block_size,
+                    )
+                    return result
+
+                scores = prefill(hooks, capture, output, *args, **kwargs)
+                assert getattr(hooks.worker, "_gr_onela_workspace", None) is None
                 logits.append(scores.clone())
                 return scores
 
@@ -246,25 +280,30 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
                 patch.object(CudaStageHooksV2, "prefill_logits", record),
                 patch.object(CudaStageHooksV2, "decode_logits", side_effect=AssertionError),
             ):
-                (result,) = llm.beam_search(
-                    [{"prompt_token_ids": ids}], params, output_mode="full", use_tqdm=False
+                results = llm.beam_search(
+                    [{"prompt_token_ids": ids} for ids in prompts],
+                    params,
+                    output_mode="full",
+                    use_tqdm=False,
                 )
             assert len(seen) == layer_types.count("linear_attention")
             assert full_attention.call_count == layer_types.count("full_attention")
             assert not llm.llm_engine.has_unfinished_requests()
-            seqs = result.sequences
-            assert all(s.tokens[:-1] == ids and s.finish_reason == "length" for s in seqs)
-            tokens = [s.tokens[-1] for s in seqs]
-            scores = [s.cum_logprob for s in seqs]
-            (row,) = logits
-            (actual,) = row
-            errors.append(_check_parity(native, expected, actual, width, tokens, scores))
-            runs.append((tokens, scores))
-            print(
-                f"width={width} tokens={len(ids)} block_size={block_size} "
-                f"kv_blocks={(len(ids) + block_size - 1) // block_size} "
-                f"native_error={errors[-1][0]:.8g} fp64_error={errors[-1][1]:.8g}"
-            )
+            (rows,) = logits
+            for ids, result, ref, logp, actual in zip(
+                prompts, results, native, expected, rows, strict=True
+            ):
+                seqs = result.sequences
+                assert all(s.tokens[:-1] == ids and s.finish_reason == "length" for s in seqs)
+                tokens = [s.tokens[-1] for s in seqs]
+                scores = [s.cum_logprob for s in seqs]
+                errors.append(_check_parity(ref, logp, actual, width, tokens, scores))
+                runs.append((tokens, scores))
+                print(
+                    f"width={width} batch={len(prompts)} tokens={len(ids)} block_size={block_size} "
+                    f"kv_blocks={(len(ids) + block_size - 1) // block_size} "
+                    f"native_error={errors[-1][0]:.8g} fp64_error={errors[-1][1]:.8g}"
+                )
         assert runs[0] == runs[-1]
         native_errors, fp64_errors = zip(*errors, strict=True)
         print(

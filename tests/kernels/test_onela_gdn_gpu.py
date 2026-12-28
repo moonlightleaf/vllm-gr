@@ -85,12 +85,13 @@ def test_replay(hk: int, hv: int, k: int, v: int, widths: tuple[int, ...]) -> No
     torch.manual_seed(2026)
     batch = 2
     channels = 2 * hk * k + hv * v
-    state = torch.randn(batch, hv, v, k, device="cuda") * 0.125
+    prompt_slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+    state = torch.randn(batch + 1, hv, v, k, device="cuda") * 0.125
     snapshot = state.clone()
     rate, bias = _rand(hv).float(), _rand(hv)
     records = _history(len(widths) - 1, batch, max(widths[:-1], default=0), hk, hv, k, v)
     requests = torch.arange(batch, device="cuda")[:, None]
-    previous = state[:, None]
+    previous = state[1:, None]
     paths = torch.empty((batch, 1, 0), device="cuda", dtype=torch.int32)
     for t, width in enumerate(widths):
         rows = batch * width
@@ -113,7 +114,20 @@ def test_replay(hk: int, hv: int, k: int, v: int, widths: tuple[int, ...]) -> No
         b, a = _rand(rows, 2 * hv).chunk(2, 1)
         out = mixed.new_empty(rows, hv, v)
         before = [x.clone() for x in records]
-        onela_gdn_decode(state, mixed, raw, a, b, rate, bias, records, paths, active, out)
+        onela_gdn_decode(
+            state,
+            mixed,
+            raw,
+            a,
+            b,
+            rate,
+            bias,
+            records,
+            paths,
+            active,
+            out,
+            prompt_slots=prompt_slots,
+        )
 
         slots = torch.arange(1, rows + 1, device="cuda", dtype=torch.int32)
         slots[~active.flatten()] = 0
@@ -137,7 +151,8 @@ def test_replay(hk: int, hv: int, k: int, v: int, widths: tuple[int, ...]) -> No
         previous = native.unflatten(0, (batch, width))
 
 
-def test_conv_gdn_replay() -> None:
+@pytest.mark.parametrize("padding", [0, 64])  # type: ignore[misc]
+def test_conv_gdn_replay(padding: int) -> None:
     """Grow beyond the log capacity on the terminal step with repeated, reordered parents."""
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
 
@@ -150,6 +165,16 @@ def test_conv_gdn_replay() -> None:
     records = _history(1, batch, 3, hk, hv, dim, dim)
     requests = torch.arange(batch, device="cuda")[:, None]
     windows, matrices = tail[:, None], state[:, None]
+    # Physical pages are out of order and separated by unused slots.
+    prompt_slots = torch.tensor([5, 2], dtype=torch.int32, device="cuda")
+
+    def scatter(x: torch.Tensor) -> torch.Tensor:
+        page = x[0].numel()
+        pool = x.new_full((7, page + padding), float("nan"))[:, :page].view(7, *x.shape[1:])
+        pool[prompt_slots] = x
+        return pool
+
+    tail, state = scatter(tail), scatter(state)
     # Match the strided parent_history slice that excludes the Prefill root.
     history = torch.full((batch, 5, 3), -1, device="cuda", dtype=torch.int32)
     history[:, :, 1] = torch.tensor([[2, 0, 2, 1, 0], [1, 1, 0, 2, 0]], device="cuda")
@@ -160,10 +185,30 @@ def test_conv_gdn_replay() -> None:
         active = torch.ones(batch, width, device="cuda", dtype=torch.bool)
         raw, a, b = _rand(rows, channels), _rand(rows, hv), _rand(rows, hv)
         mixed = onela_conv1d(
-            raw, weight, None, tail.transpose(1, 2), records.raw[:step], paths, active
+            raw,
+            weight,
+            None,
+            tail.transpose(1, 2),
+            records.raw[:step],
+            paths,
+            active,
+            prompt_slots=prompt_slots,
         )
         out = raw.new_empty(rows, hv, dim)
-        onela_gdn_decode(state, mixed, raw, a, b, rate, bias, records, paths, active, out)
+        onela_gdn_decode(
+            state,
+            mixed,
+            raw,
+            a,
+            b,
+            rate,
+            bias,
+            records,
+            paths,
+            active,
+            out,
+            prompt_slots=prompt_slots,
+        )
 
         # Reorder private native windows and matrices without reading the OneLA log.
         parent = paths[:, :, 0] if step else torch.zeros_like(active, dtype=torch.long)
@@ -181,6 +226,37 @@ def test_conv_gdn_replay() -> None:
         matrices = native.unflatten(0, (batch, width))
 
 
+def test_invalid_prompt_pages_do_not_read_or_append() -> None:
+    # Slot zero is reserved and slot two is past the end of both native pools.
+    slots = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
+    state = torch.randn(2, 16, 128, 128, device="cuda")
+    raw, tail, weight = _rand(2, 6144), _rand(2, 6144, 3), _rand(6144, 4)
+    paths = torch.empty(2, 1, 0, device="cuda", dtype=torch.int32)
+    active = torch.ones(2, 1, device="cuda", dtype=torch.bool)
+    records = _history(1, 2, 1)
+    mixed = onela_conv1d(
+        raw, weight, None, tail, records.raw[:0], paths, active, prompt_slots=slots
+    )
+    assert mixed.isnan().all()
+    out = raw.new_empty(2, 16, 128)
+    onela_gdn_decode(
+        state,
+        raw,
+        raw,
+        _rand(2, 16),
+        _rand(2, 16),
+        _rand(16).float(),
+        _rand(16),
+        records,
+        paths,
+        active,
+        out,
+        prompt_slots=slots,
+    )
+    assert out.isnan().all()
+    assert all(field.eq(17).all() for field in records)
+
+
 def test_masked_and_invalid_paths() -> None:
     records = _history(3, 2, 7)
     paths = torch.zeros(2, 4, 4, device="cuda", dtype=torch.long)[:, :, 1:3]
@@ -189,11 +265,14 @@ def test_masked_and_invalid_paths() -> None:
     paths[1, 1, 1] = 2**32 + 1
     active = torch.ones(2, 4, dtype=torch.bool, device="cuda")
     active[:, 0] = False
-    state = torch.zeros(2, 16, 128, 128, device="cuda")
+    prompt_slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+    state = torch.zeros(3, 16, 128, 128, device="cuda")
     mixed, raw = _rand(8, 6144), _rand(8, 6144)
     out = raw.new_empty(8, 16, 128)
     a, b, rate, bias = _rand(8, 16), _rand(8, 16), _rand(16).float(), _rand(16)
-    onela_gdn_decode(state, mixed, raw, a, b, rate, bias, records, paths, active, out)
+    onela_gdn_decode(
+        state, mixed, raw, a, b, rate, bias, records, paths, active, out, prompt_slots=prompt_slots
+    )
     assert not out[::4].count_nonzero()
     assert out[1::4].isnan().all()
     assert out.view(2, 4, 16, 128)[:, 2:].isfinite().all()
@@ -208,7 +287,8 @@ def test_graph_replay(hk: int, hv: int) -> None:
     torch.manual_seed(89)
     width = 512
     channels = (2 * hk + hv) * 128
-    state = torch.randn(1, hv, 128, 128, device="cuda")
+    prompt_slots = torch.ones(1, device="cuda", dtype=torch.int32)
+    state = torch.randn(3, hv, 128, 128, device="cuda")
     records = _history(2, 1, width, hk, hv)
     records.raw[0].normal_()
     records.decay[0].uniform_()
@@ -218,18 +298,34 @@ def test_graph_replay(hk: int, hv: int) -> None:
     paths = torch.zeros(1, width, 1, dtype=torch.long, device="cuda")
     out = state.new_empty((width, hv, 128), dtype=torch.bfloat16)
     raw = _rand(width, channels)
-    weight, tail = _rand(channels, 4), _rand(1, channels, 3)
+    weight, tail = _rand(channels, 4), _rand(3, channels, 3)
     a, b, rate, bias = _rand(width, hv), _rand(width, hv), _rand(hv).float(), _rand(hv)
 
     def decode(history: OneLAHistory, dst: torch.Tensor) -> None:
-        mixed = onela_conv1d(raw, weight, None, tail, history.raw[:1], paths, active)
-        onela_gdn_decode(state, mixed, raw, a, b, rate, bias, history, paths, active, dst)
+        mixed = onela_conv1d(
+            raw, weight, None, tail, history.raw[:1], paths, active, prompt_slots=prompt_slots
+        )
+        onela_gdn_decode(
+            state,
+            mixed,
+            raw,
+            a,
+            b,
+            rate,
+            bias,
+            history,
+            paths,
+            active,
+            dst,
+            prompt_slots=prompt_slots,
+        )
 
     decode(records, out)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         decode(records, out)
-    for parent in (width - 1, 3):
+    for slot, parent in ((2, width - 1), (1, 3)):
+        prompt_slots.fill_(slot)
         paths.fill_(parent)
         active[:, 1::2].logical_not_()
         raw.normal_()
@@ -245,7 +341,8 @@ def test_graph_replay(hk: int, hv: int) -> None:
 
 
 def test_reject_invalid_metadata() -> None:
-    state = torch.empty(1, 16, 128, 128, device="cuda")
+    prompt_slots = torch.ones(1, device="cuda", dtype=torch.int32)
+    state = torch.empty(2, 16, 128, 128, device="cuda")
     mixed, raw = _rand(2, 6144), _rand(2, 6144)
     a, b, rate, bias = _rand(2, 16), _rand(2, 16), _rand(16).float(), _rand(16)
     records = _history(1, 1, 2)
@@ -273,14 +370,17 @@ def test_reject_invalid_metadata() -> None:
         (10, out.transpose(1, 2)),
     ):
         with pytest.raises(ValueError, match="OneLA"):
-            onela_gdn_decode(*args[:i], bad, *args[i + 1 :])
+            onela_gdn_decode(*args[:i], bad, *args[i + 1 :], prompt_slots=prompt_slots)
+    for bad in (prompt_slots.long(), prompt_slots.cpu(), prompt_slots[:0], prompt_slots.view(1, 1)):
+        with pytest.raises(ValueError, match="prompt slots"):
+            onela_gdn_decode(*args, prompt_slots=bad)
 
 
 @pytest.mark.parametrize("hk,hv", [(3, 4), (8, 4)])  # type: ignore[misc]
 def test_reject_invalid_groups(hk: int, hv: int) -> None:
     records = _history(1, 1, 2, hk, hv)
     mixed = _rand(2, (2 * hk + hv) * 128)
-    state = torch.zeros(1, hv, 128, 128, device="cuda")
+    state = torch.zeros(2, hv, 128, 128, device="cuda")
     with pytest.raises(ValueError, match="OneLA"):
         onela_gdn_decode(
             state,
@@ -294,4 +394,5 @@ def test_reject_invalid_groups(hk: int, hv: int) -> None:
             torch.empty(1, 2, 0, device="cuda", dtype=torch.int32),
             torch.ones(1, 2, device="cuda", dtype=torch.bool),
             mixed.new_empty(2, hv, 128),
+            prompt_slots=torch.ones(1, device="cuda", dtype=torch.int32),
         )

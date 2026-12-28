@@ -150,12 +150,17 @@ def _acknowledge_retirement(scheduler, session):
 
 
 def _hybrid_scheduler(
-    *, moe: bool, full_attention_group_id: int = 1, max_steps: int = 1, num_blocks: int = 4
+    *,
+    moe: bool,
+    full_attention_group_id: int = 1,
+    max_steps: int = 1,
+    num_blocks: int = 4,
+    batch_sizes: tuple[int, ...] = (1,),
 ):
     gr, _, _ = resolve_startup_config(
         {"attention-config": {"backend": "CUSTOM"}},
         {
-            "beam_batch_sizes": [1],
+            "beam_batch_sizes": list(batch_sizes),
             "beam_width": [4],
             "candidate_width": [4],
             "max_decode_steps": max_steps,
@@ -274,6 +279,49 @@ def test_hybrid_prefill_leases_all_groups_and_publishes_only_full_attention(
         update_gr_from_output(scheduler, session, scheduled, SimpleNamespace())
         assert all(block.ref_cnt == 0 for block in blocks)
         assert pool.get_num_free_blocks() == 3
+
+
+@pytest.mark.l1
+def test_hybrid_batch_pins_distinct_native_groups_until_aborted_prefill_drains():
+    request = make_multi_batch_request()
+    scheduler = _hybrid_scheduler(moe=False, max_steps=3, num_blocks=7, batch_sizes=(1, 2))
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    # Both prompts need one full-attention page and two distinct GDN slots.
+    for item in request.items:
+        req = item.request
+        scheduler.requests[req.request_id] = _RequestStub(
+            request_id=req.request_id,
+            is_prefill_chunk=False,
+            num_output_placeholders=0,
+            num_prompt_tokens=len(req.prompt_token_ids),
+            num_computed_tokens=0,
+        )
+    session = _add_scheduled_session(scheduler, request)
+    busy = pool.get_new_blocks(1)
+    assert _first_prefill_cache_pins(scheduler, session, None) is None
+    pool.free_blocks(busy)
+    assert _first_prefill_cache_pins(scheduler, session, None) == ()
+
+    blocks = []
+    expected = []
+    for req_id in reversed(session.request_ids):
+        native = scheduler.requests[req_id]
+        length = native.num_prompt_tokens
+        groups = manager.coordinator.allocate_new_blocks(req_id, length + 2, length)
+        blocks.extend(group[0] for group in groups)
+        expected.append((groups[1][0].block_id,))
+        native.num_computed_tokens = length
+    assert len({b.block_id for b in blocks}) == 6
+    output = SimpleNamespace(num_scheduled_tokens={"session-0:1": 2, "session-0": 3})
+    stage = attach_gr_stage_metadata(scheduler, output, session)
+    assert stage.kv_blocks == tuple(reversed(expected))
+    abort_gr_session(scheduler, session.session_id)
+    assert all(b.ref_cnt == 1 for b in blocks)
+    setattr(output, GR_STAGE_OUTPUT_ATTR, {session.session_id: stage})
+    update_gr_from_output(scheduler, session, output, SimpleNamespace())
+    assert all(b.ref_cnt == 0 for b in blocks)
+    assert pool.get_num_free_blocks() == 6
 
 
 @pytest.mark.l1

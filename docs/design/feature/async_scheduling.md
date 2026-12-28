@@ -132,26 +132,41 @@ the prompt and `max_tokens - 1` lookahead tokens, including full-attention
 pages crossed during Decode. Native metadata retains every group. Only the
 full-attention block IDs appear in `GRStageMetadata.kv_blocks`.
 
-With one complete prompt, no prefix caching and no speculative decoding,
-each GDN group has one stable slot. Each dispatch pins every cache group
-until its work completes. The Worker uses the Host block IDs to select
-read-only views of the same slots that native Prefill writes. The FP32
-recurrent matrix keeps its native `[1, HV, V, K]` layout. The BF16
-convolution tail uses `[1, C, 3]` with the native strides. A sequence-first
-cache only needs a view that swaps the last two axes. Neither path copies
-the prompt state or reads a device index back to the Host.
+With complete prompts, prefix caching disabled and no speculative decoding,
+each prompt owns one stable slot in each GDN group. Each dispatch pins all
+groups until its work completes. Native Prefill can reorder requests, so
+the Worker matches the Host block tables by request ID and binds them in
+the same order as the restored logits and full-attention block tables.
+
+For batches that need Decode, including a single prompt, the Worker
+uploads one contiguous int32 slot table during Prefill. Each row maps the prompts in
+logical order to physical slots in one GDN group. All layers in that group
+reuse the same row for both convolution and GDN throughout Decode.
+The Decode kernels index the read-only FP32 recurrent matrices and BF16
+convolution tails with the physical page strides, including any padding.
+A sequence-first convolution cache only needs a view that swaps the last
+two axes. No prompt state is copied or read back to the Host.
 
 [OneLA](../../../vllm_gr/v1/worker/cuda/onela_backend.py) replaces only
 the GDN core in the current Decode forward context. Projections, gating,
 normalization and the MLP stay in the model. Full attention uses the Beam
 prefix and suffix pools. At each step, the Worker resolves direct selection
-parents once into a shared `[1, width, step]` path that excludes the Prefill
-root. A live branch pointing to an unwritten row reports a dispatch error.
+parents once into shared `[batch, width, step]` paths that exclude the
+Prefill root. Parent indices are local to a prompt. If a live branch
+points to an unwritten row, OneLA masks the branch and sets the error
+code for that prompt on the device. The Beam API returns one failure
+for the entire batch if any prompt reports an error.
+
+The Worker validates the native pages and history at KV binding, the
+prompt slots at Prefill and the shared paths once per Decode step.
+Each layer still checks its live projections, weights and output. The
+convolution reads only the resolved prefix of the preallocated history.
 
 For multi-token hybrid deployments, model loading reserves the OneLA
 workspace and one Beam attention context before KV memory profiling.
-Both use the prewarmed postprocess capacity. Only full-attention layers
-receive suffix K/V pools. KV initialization validates both allocations
+Both use the prewarmed postprocess capacity, the largest configured
+prompt count within the scheduler's sequence limit. Only full-attention
+layers receive suffix K/V pools. KV initialization validates both allocations
 against the model and the native cache groups before publishing the
 context and layer indices. Replacing the native cache invalidates the
 bindings and prompt views. After the previous owner drains, a new
@@ -161,10 +176,13 @@ single-token deployments keep their usual context initialization.
 Each GDN layer stores BF16 raw convolution inputs and FP32 decay, delta
 and normalized key records. Each field is contiguous in step, request,
 Beam and feature order. The capacity is `max_decode_steps - 2` records per
-Beam for multi-token deployments. A shorter request uses a prefix view.
-The final Decode writes no record. Only the current stage owner can use
-this workspace. Retirement drops the prompt views after the Worker and
-output consumers drain, so the next session can reuse the buffers.
+Beam for multi-token deployments. The final Decode writes no record.
+At model load, OneLA builds compact views of the same buffers for each
+admitted prompt count and output length from 2 to `max_decode_steps`.
+The step stride follows the live prompt count. These views hold no
+request IDs, native cache bindings or execution progress. Only the current
+stage owner can use the workspace. Retirement drops the prompt bindings
+after the Worker and output consumers drain.
 
 ## Configuration
 

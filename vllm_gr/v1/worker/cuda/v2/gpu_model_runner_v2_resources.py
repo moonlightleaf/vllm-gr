@@ -119,7 +119,7 @@ def reserve_hybrid_decode_storage(runner: Any) -> int:
         workspace.key.beam_width,
         workspace.max_decode_steps,
         workspace.device,
-        max_batch=workspace.max_batch,
+        batch_sizes=tuple(b for b in cfg.deployment.beam_batch_sizes if b <= workspace.max_batch),
     )
     # There is no native KV mapping yet. Only full-attention layers own K/V pools.
     context = create_beam_context(

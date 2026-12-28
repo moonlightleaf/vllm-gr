@@ -145,10 +145,11 @@ The native GDN layers keep their own state dimensions. vLLM selects the
 dense MLP or sparse experts independently of the attention type.
 
 The derived `execution_mode` defaults to `default` for existing uniform
-decoders. CUDA selects `prefill_only` for a single output token and
-`hybrid_decode` for a deployment budget of two to eight. The frontend
-validates the fixed-width, single-request contract from the snapshot
-without discovering a local device. EngineCore and the Worker recheck the local platform and mode.
+decoders. CUDA selects `prefill_only` for a deployment budget of one output
+token and `hybrid_decode` for a budget of two to eight. The frontend checks
+the fixed beam width and configured prompt counts against the snapshot
+without discovering a local device. EngineCore and the Worker recheck the
+local platform and mode.
 The Worker validates the actual cache tensors during KV initialization.
 The native Worker consumes `SchedulerOutput` block IDs by group position.
 At startup the Scheduler and Worker must agree on the ordered cache groups,

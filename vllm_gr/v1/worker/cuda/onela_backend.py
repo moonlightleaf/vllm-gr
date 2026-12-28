@@ -10,9 +10,11 @@ import torch
 
 from vllm_gr.models.beam_model_spec import BeamModelSpec, GDNLayerSpec
 from vllm_gr.ops.cuda.onela_ancestry import resolve_onela_parents
-from vllm_gr.ops.cuda.onela_conv import onela_conv1d
-from vllm_gr.ops.cuda.onela_gdn import OneLAHistory, onela_gdn_decode
+from vllm_gr.ops.cuda.onela_conv import _onela_conv1d_bound
+from vllm_gr.ops.cuda.onela_gdn import OneLAHistory, _onela_gdn_decode_bound
 from vllm_gr.v1.worker.cuda.gr_inputs import ERROR_DISPATCH_STATE
+
+_WorkspaceView = tuple[torch.Tensor, torch.Tensor, dict[int, OneLAHistory]]
 
 
 def _history_layout(layer: GDNLayerSpec) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
@@ -37,10 +39,11 @@ class OneLAWorkspace:
         max_tokens: int,
         device: torch.device,
         *,
-        max_batch: int,
+        batch_sizes: tuple[int, ...],
     ) -> None:
-        if max_batch < 1 or width < 1 or max_tokens < 2:
+        if not batch_sizes or min(batch_sizes) < 1 or width < 1 or max_tokens < 2:
             raise ValueError("Invalid OneLA workspace capacity")
+        max_batch = max(batch_sizes)
         self.max_batch = max_batch
         self.width = width
         self.max_tokens = max_tokens
@@ -58,6 +61,19 @@ class OneLAWorkspace:
                         for tail, dtype in _history_layout(layer)
                     )
                 )
+
+        # Native groups are not bound yet. Each group has at least one GDN
+        # layer, so this bounds one int32 slot per group and prompt.
+        self.prompt_slots = torch.empty(
+            len(self.history) * max_batch, dtype=torch.int32, device=device
+        )
+        # Only storage aliases live here. Native KV bindings, slot contents
+        # and Decode progress belong to the current batch.
+        self._views = {
+            (batch, tokens): self._make_view(batch, tokens - 2)
+            for batch in batch_sizes
+            for tokens in range(2, max_tokens + 1)
+        }
 
     def validate(
         self,
@@ -90,35 +106,20 @@ class OneLAWorkspace:
         check(self.written, (slots * max_batch, width), torch.bool)
         check(self.paths, (slots * max_batch * width,), torch.int32)
         layers = {x.layer_idx: x for x in spec.layers if isinstance(x, GDNLayerSpec)}
+        check(self.prompt_slots, (len(layers) * max_batch,), torch.int32)
         if self.history.keys() != layers.keys():
             raise ValueError("OneLA workspace does not match the GDN layers")
         for idx, layer in layers.items():
             for field, (tail, dtype) in zip(self.history[idx], _history_layout(layer), strict=True):
                 check(field, (slots, max_batch, width, *tail), dtype)
 
-    def view(
-        self, batch_size: int, width: int, max_tokens: int
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[int, OneLAHistory]]:
-        """Bind compact prefixes before the first write of a fixed-member batch."""
-        if (
-            not 1 <= batch_size <= self.max_batch
-            or width != self.width
-            or not 2 <= max_tokens <= self.max_tokens
-        ):
-            raise ValueError("OneLA request exceeds the model workspace")
-        slots = max_tokens - 2
+    def _make_view(self, batch_size: int, slots: int) -> _WorkspaceView:
         rows = slots * batch_size
-        paths = self.paths[: rows * width].view(batch_size, width, slots)
-        if batch_size == self.max_batch and max_tokens == self.max_tokens:
-            return self.written, paths, self.history
+        paths = self.paths[: rows * self.width].view(batch_size, self.width, slots)
 
         def compact(field: torch.Tensor) -> torch.Tensor:
-            if batch_size == self.max_batch:
-                return field[:slots]
-            # The kernels stride between steps by the live batch size.
-            tail = field.shape[2:]
-            pool = field.view(field.size(0) * self.max_batch, *tail)
-            return pool[:rows].view(slots, batch_size, *tail)
+            # A rectangular slice would leave gaps between steps at partial capacity.
+            return field.flatten(0, 1)[:rows].unflatten(0, (slots, batch_size))
 
         history = {
             idx: OneLAHistory(*(compact(field) for field in records))
@@ -126,27 +127,29 @@ class OneLAWorkspace:
         }
         return self.written[:rows], paths, history
 
+    def view(self, batch_size: int, width: int, max_tokens: int) -> _WorkspaceView:
+        """Borrow one prebuilt shape until the owning batch drains."""
+        view = self._views.get((batch_size, max_tokens))
+        if width != self.width or view is None:
+            raise ValueError("OneLA request does not match a preallocated shape")
+        return view
+
     @property
     def device_memory_bytes(self) -> int:
         records = sum(t.nbytes for history in self.history.values() for t in history)
-        return records + self.written.nbytes + self.paths.nbytes
+        return records + self.written.nbytes + self.paths.nbytes + self.prompt_slots.nbytes
 
 
 class OneLALayer:
     """Decode-only target for vLLM's qwen_gdn_attention_core custom op."""
 
-    def __init__(self, layer: Any, slot: int, records: OneLAHistory) -> None:
+    def __init__(self, layer: Any, prompt_slots: torch.Tensor, records: OneLAHistory) -> None:
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
-        conv, ssm = layer.kv_cache
-        if not 0 < slot < min(conv.size(0), ssm.size(0)):
-            raise ValueError("OneLA requires a live, non-null GDN slot")
         self.layer = layer
-        self.state = ssm.narrow(0, slot, 1)
-        # Keep page padding outside the view. SD stores channels at unit stride.
-        self.conv = conv.narrow(0, slot, 1)
-        if not is_conv_state_dim_first():
-            self.conv = self.conv.transpose(1, 2)
+        self.prompt_slots = prompt_slots
+        conv, self.state = layer.kv_cache
+        self.conv = conv if is_conv_state_dim_first() else conv.transpose(1, 2)
         self.records = records
         self.pending: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -156,50 +159,85 @@ class OneLALayer:
         if self.pending is None:
             raise RuntimeError("OneLA layer has no pending Decode step")
         active, paths = self.pending
-        mixed = onela_conv1d(
-            mixed_qkv,
-            self.layer.conv1d.weight.squeeze(1),
-            self.layer.conv1d.bias,
-            self.conv,
-            self.records.raw[: paths.size(2)],
-            paths,
-            active,
-        )
-        onela_gdn_decode(
-            self.state,
-            mixed,
-            mixed_qkv,
-            a,
-            b,
-            self.layer.A_log,
-            self.layer.dt_bias,
-            self.records,
-            paths,
-            active,
-            core_attn_out,
-        )
+        # KV binding validates the native pools and workspace. The batch
+        # binds prompt slots once and resolves the active paths once per step.
+        # Only projections, weights and output can change at each invocation.
+        with torch.accelerator.device_index(self.state.get_device()):
+            mixed = _onela_conv1d_bound(
+                mixed_qkv,
+                self.layer.conv1d.weight.squeeze(1),
+                self.layer.conv1d.bias,
+                self.conv,
+                self.records.raw,
+                paths,
+                active,
+                prompt_slots=self.prompt_slots,
+            )
+            _onela_gdn_decode_bound(
+                self.state,
+                mixed,
+                mixed_qkv,
+                a,
+                b,
+                self.layer.A_log,
+                self.layer.dt_bias,
+                self.records,
+                paths,
+                active,
+                core_attn_out,
+                prompt_slots=self.prompt_slots,
+            )
         self.pending = None
 
 
-class OneLABatch:
-    """One request's read-only prompt views and append-only Decode records."""
+def _group_slots(
+    worker: Any, requests: list[Any], storage: OneLAWorkspace
+) -> dict[int, torch.Tensor]:
+    """Share a single request-ordered slot row across all layers of a GDN group."""
+    from vllm.utils.torch_utils import async_tensor_h2d
 
-    def __init__(self, worker: Any, request: Any, width: int, max_tokens: int) -> None:
+    mapping = worker._gr_beam_kv_cache_mapping
+    groups: dict[int, list[int]] = {}
+    for group in range(len(mapping.groups)):
+        if group == mapping.full_attention_group_id:
+            continue
+        ids = [r.block_ids[group] for r in requests]
+        if any(len(row) != 1 for row in ids):
+            raise ValueError("OneLA requires one native slot per prompt and GDN group")
+        slots = [row[0] for row in ids]
+        if any(not 0 < slot < worker.kv_cache_config.num_blocks for slot in slots):
+            raise ValueError("OneLA requires a live, non-null GDN slot")
+        if len(set(slots)) != len(slots):
+            raise ValueError("OneLA requires distinct GDN slots for different prompts")
+        groups[group] = slots
+
+    batch = len(requests)
+    # Upload all groups together, once per Prefill. Consecutive batches can
+    # reuse this storage only after the previous stage owner has drained.
+    table = storage.prompt_slots[: len(groups) * batch].view(len(groups), batch)
+    async_tensor_h2d(list(groups.values()), out=table)
+    return {group: table[i] for i, group in enumerate(groups)}
+
+
+class OneLABatch:
+    """A fixed batch's read-only prompt views and append-only Decode records."""
+
+    def __init__(self, worker: Any, requests: list[Any], width: int, max_tokens: int) -> None:
         mapping = worker._gr_beam_kv_cache_mapping
         self.mrope_num_dims = worker.model_config.mrope_num_dims
         native = worker.compilation_config.static_forward_context
         storage: OneLAWorkspace = worker._gr_onela_workspace
-        self.written, self.paths, history = storage.view(1, width, max_tokens)
+        self.written, self.paths, history = storage.view(len(requests), width, max_tokens)
+        slots = _group_slots(worker, requests, storage)
         self.layers: dict[str, OneLALayer] = {}
         self.step = 0
         for entry in mapping.layers:
             if entry.kv_cache_group_id == mapping.full_attention_group_id:
                 continue
-            ids = request.block_ids[entry.kv_cache_group_id]
-            if len(ids) != 1:
-                raise ValueError("OneLA requires one native slot per GDN group")
             name = entry.layer_name
-            self.layers[name] = OneLALayer(native[name], ids[0], history[entry.layer_idx])
+            self.layers[name] = OneLALayer(
+                native[name], slots[entry.kv_cache_group_id], history[entry.layer_idx]
+            )
 
     def decode_positions(self, positions: torch.Tensor) -> torch.Tensor:
         """Text tokens share one position across the model's M-RoPE axes."""
@@ -211,18 +249,26 @@ class OneLABatch:
     def from_prefill(cls, worker: Any, output: Any, stage: Any) -> OneLABatch:
         # With prefix caching and chunking disabled, the Host block table
         # identifies the same stable slots as prefill_state_indices on GPU.
-        requests = output.scheduled_new_reqs
-        if len(requests) != 1 or (requests[0].req_id,) != tuple(stage.request_ids):
-            raise ValueError("OneLA requires one complete native Prefill")
-        request = requests[0]
+        scheduled = output.scheduled_new_reqs
+        by_id = {r.req_id: r for r in scheduled}
         if (
-            request.num_computed_tokens != 0
-            or output.num_scheduled_tokens[request.req_id] != request.prompt_len
-            or len(request.block_ids) != len(worker._gr_beam_kv_cache_mapping.groups)
+            len(scheduled) != len(by_id)
+            or len(by_id) != len(stage.request_ids)
+            or by_id.keys() != set(stage.request_ids)
         ):
-            raise ValueError("OneLA requires a complete prompt and all native cache groups")
+            raise ValueError("OneLA requires one complete native Prefill per batch member")
+        # Native rows may have been reordered. Decode uses the same logical
+        # request order as the restored Prefill logits and full-attention KV.
+        requests = [by_id[req_id] for req_id in stage.request_ids]
+        for request in requests:
+            if (
+                request.num_computed_tokens != 0
+                or output.num_scheduled_tokens.get(request.req_id) != request.prompt_len
+                or len(request.block_ids) != len(worker._gr_beam_kv_cache_mapping.groups)
+            ):
+                raise ValueError("OneLA requires a complete prompt and all native cache groups")
         params = stage.beam_params
-        return cls(worker, request, params.beam_width, params.max_tokens)
+        return cls(worker, requests, params.beam_width, params.max_tokens)
 
     def prepare(self, state: Any, active: torch.Tensor, step: int | None) -> None:
         if (
@@ -231,12 +277,13 @@ class OneLABatch:
             or any(x.pending is not None for x in self.layers.values())
         ):
             raise RuntimeError("OneLA requires consecutive Decode steps")
+        batch = self.paths.size(0)
         paths = resolve_onela_parents(
-            state.history_parent_ids[:1],
+            state.history_parent_ids[:batch],
             active,
             self.written,
             self.paths,
-            state.error_code[:1],
+            state.error_code[:batch],
             step,
             ERROR_DISPATCH_STATE,
         )

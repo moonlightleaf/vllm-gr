@@ -22,6 +22,9 @@ class OneLAHistory(NamedTuple):
 @triton.jit
 def _onela_gdn_kernel(
     State,
+    PromptSlots,
+    num_slots,
+    stride_state,
     Mixed,
     Raw,
     A,
@@ -78,7 +81,11 @@ def _onela_gdn_kernel(
     # Neighboring programs process siblings at the same head and value tile.
     # Only BV rows of the prompt matrix are live in a warp. Replaying the
     # rank-one updates here keeps the packed Decode rounding before each dot.
-    base = State + (request * HV + hv) * V * K
+    slot = tl.load(PromptSlots + request).to(tl.int64)
+    if (slot <= 0) | (slot >= num_slots):
+        tl.store(dst, float("nan"), lane)
+        return
+    base = State + slot * stride_state + hv * V * K
     state = tl.load(
         base + value[:, None] * K + col[None, :],
         lane[:, None] & (col[None, :] < K),
@@ -163,11 +170,15 @@ def onela_gdn_decode(
     ancestors: torch.Tensor,
     active: torch.Tensor,
     out: torch.Tensor,
+    *,
+    prompt_slots: torch.Tensor,
 ) -> None:
     """Run one Qwen3.5 GDN layer for request-major BF16 Decode rows.
 
-    State is a read-only FP32 prompt snapshot [B, HV, V, K]. Each
-    group of HV / HK consecutive value heads shares one query/key head.
+    State is the read-only native FP32 pool [pages, HV, V, K] with
+    optional padding between pages.
+    Each prompt_slots[b] selects a non-null page in this layer's group.
+    Each group of HV / HK consecutive value heads shares one query/key head.
     Raw and mixed contain the packed Q, K, V rows before and after convolution.
     The FP32 history preserves packed Decode rounding. Each ancestors[b,w,t]
     indexes a written row in each history field at [t, b], excluding the Prefill
@@ -177,17 +188,12 @@ def onela_gdn_decode(
     Inactive rows return zero. Out-of-capacity ancestors return NaN. Neither
     appends a record. The caller supplies disjoint output and record buffers.
     """
-    bf16 = (mixed, raw, a, b, records.raw, out)
-    fp32 = (state, log_rate, records.decay, records.delta, records.key)
     device = state.device
-    if not state.is_cuda or any(
-        x.device != device for x in (*bf16, *fp32, dt_bias, ancestors, active)
-    ):
+    if not state.is_cuda or any(x.device != device for x in (*records, ancestors, active)):
         raise ValueError("OneLA inputs must share a CUDA device")
     if (
-        any(x.dtype != torch.bfloat16 for x in bf16)
-        or any(x.dtype != torch.float32 for x in fp32)
-        or dt_bias.dtype not in (torch.bfloat16, torch.float32)
+        records.raw.dtype != torch.bfloat16
+        or any(x.dtype != torch.float32 for x in (state, records.decay, records.delta, records.key))
         or ancestors.dtype not in (torch.int32, torch.int64)
         or active.dtype != torch.bool
     ):
@@ -201,7 +207,13 @@ def onela_gdn_decode(
     ):
         raise ValueError("Invalid OneLA GDN rank")
     batch, width = active.shape
-    rows = batch * width
+    if (
+        prompt_slots.shape != (batch,)
+        or prompt_slots.dtype != torch.int32
+        or prompt_slots.device != device
+        or not prompt_slots.is_contiguous()
+    ):
+        raise ValueError("Invalid OneLA GDN prompt slots")
     _, hv, v, k = state.shape
     hk = records.key.size(-2)
     channels = 2 * hk * k + hv * v
@@ -215,31 +227,20 @@ def onela_gdn_decode(
         or (steps < slots and width > capacity)
         or (steps > 0 and capacity == 0)
         or ancestors.shape[:2] != active.shape
-        or state.size(0) != batch
-        or mixed.shape != (rows, channels)
-        or raw.shape != mixed.shape
-        or a.shape != (rows, hv)
-        or b.shape != a.shape
-        or log_rate.shape != (hv,)
-        or dt_bias.shape != log_rate.shape
+        or state.size(0) < 2
         or records.raw.shape != (*history, channels)
         or records.decay.shape != (*history, hv)
         or records.delta.shape != (*history, hv, v)
         or records.key.shape != (*history, hk, k)
-        or out.shape != (rows, hv, v)
     ):
         raise ValueError("Invalid OneLA GDN shape or history capacity")
-    if any(not x.is_contiguous() for x in (state, log_rate, dt_bias, *records, out)) or any(
-        x.stride(1) != 1 for x in (mixed, raw, a, b, active)
-    ):
+    if not state.is_contiguous() and (not state[0].is_contiguous() or state.stride(0) < hv * v * k):
+        raise ValueError("Invalid OneLA GDN state page strides")
+    if any(not x.is_contiguous() for x in records) or active.stride(1) != 1:
         raise ValueError("Invalid OneLA GDN strides")
 
-    # Expose more warps for small batches. Wider batches amortize Q/K
-    # normalization and history lookup over twice as many value rows.
-    bv = 8 if rows <= 64 else 16
-    grid = (rows, triton.cdiv(v, bv), hv)
     with torch.accelerator.device_index(state.get_device()):
-        _onela_gdn_kernel[grid](
+        _onela_gdn_decode_bound(
             state,
             mixed,
             raw,
@@ -247,27 +248,96 @@ def onela_gdn_decode(
             b,
             log_rate,
             dt_bias,
-            *records,
-            ancestors if steps else None,
+            records,
+            ancestors,
             active,
             out,
-            batch,
-            width,
-            capacity,
-            steps,
-            mixed.stride(0),
-            raw.stride(0),
-            a.stride(0),
-            b.stride(0),
-            *ancestors.stride(),
-            active.stride(0),
-            WRITE=steps < slots,
-            HK=hk,
-            HV=hv,
-            K=k,
-            V=v,
-            BK=triton.next_power_of_2(k),
-            BV=bv,
-            FV=triton.next_power_of_2(v),
-            num_warps=1,
+            prompt_slots=prompt_slots,
         )
+
+
+def _onela_gdn_decode_bound(
+    state: torch.Tensor,
+    mixed: torch.Tensor,
+    raw: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    log_rate: torch.Tensor,
+    dt_bias: torch.Tensor,
+    records: OneLAHistory,
+    ancestors: torch.Tensor,
+    active: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    prompt_slots: torch.Tensor,
+) -> None:
+    """Check live inputs and launch with validated storage on the current device."""
+    batch, width, steps = ancestors.shape
+    rows = batch * width
+    _, hv, v, k = state.shape
+    hk = records.key.size(-2)
+    slots, _, capacity, channels = records.raw.shape
+    device = state.device
+    bf16 = (mixed, raw, a, b, out)
+    if any(x.device != device for x in (*bf16, log_rate, dt_bias)):
+        raise ValueError("OneLA inputs must share a CUDA device")
+    if (
+        any(x.dtype != torch.bfloat16 for x in bf16)
+        or log_rate.dtype != torch.float32
+        or dt_bias.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        raise ValueError("Invalid OneLA GDN dtype")
+    if (
+        mixed.shape != (rows, channels)
+        or raw.shape != mixed.shape
+        or a.shape != (rows, hv)
+        or b.shape != a.shape
+        or log_rate.shape != (hv,)
+        or dt_bias.shape != log_rate.shape
+        or out.shape != (rows, hv, v)
+    ):
+        raise ValueError("Invalid OneLA GDN shape")
+    if any(not x.is_contiguous() for x in (log_rate, dt_bias, out)) or any(
+        x.stride(1) != 1 for x in (mixed, raw, a, b)
+    ):
+        raise ValueError("Invalid OneLA GDN strides")
+
+    # Expose more warps for small batches. Wider batches amortize Q/K
+    # normalization and history lookup over twice as many value rows.
+    bv = 8 if rows <= 64 else 16
+    grid = (rows, triton.cdiv(v, bv), hv)
+    _onela_gdn_kernel[grid](
+        state,
+        prompt_slots,
+        state.size(0),
+        state.stride(0),
+        mixed,
+        raw,
+        a,
+        b,
+        log_rate,
+        dt_bias,
+        *records,
+        ancestors if steps else None,
+        active,
+        out,
+        batch,
+        width,
+        capacity,
+        steps,
+        mixed.stride(0),
+        raw.stride(0),
+        a.stride(0),
+        b.stride(0),
+        *ancestors.stride(),
+        active.stride(0),
+        WRITE=steps < slots,
+        HK=hk,
+        HV=hv,
+        K=k,
+        V=v,
+        BK=triton.next_power_of_2(k),
+        BV=bv,
+        FV=triton.next_power_of_2(v),
+        num_warps=1,
+    )

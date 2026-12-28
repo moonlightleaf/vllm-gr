@@ -84,8 +84,9 @@ def _check_table(work: Path) -> None:
         return result
 
     params = BeamSearchParams(beam_width=width, max_tokens=3, temperature=1.0, ignore_eos=True)
+    prompts = ([4, 5], [7], [9, 8, 7], [6, 5, 4, 3])
     with GRLLM(
-        **_engine_args(_MODEL_ENV),
+        **(_engine_args(_MODEL_ENV) | {"max_num_seqs": len(prompts)}),
         hf_overrides={"head_dtype": "float32"},
         attention_config={"backend": "CUSTOM"},
         gr=dict(
@@ -99,7 +100,7 @@ def _check_table(work: Path) -> None:
             ),
             beam_width=[width] * 3,
             candidate_width=[width] * 3,
-            beam_batch_sizes=[1],
+            beam_batch_sizes=[1, 2, 4],
             max_decode_steps=3,
             prefix_policy="off",
             prefill_graph_enabled=False,
@@ -108,16 +109,26 @@ def _check_table(work: Path) -> None:
             dense_prefill="off",
         ),
     ) as llm:
-        with patch.object(LogitsProcessor, "forward", observe):
-            (output,) = llm.beam_search(
-                [{"prompt_token_ids": [4, 5]}], params, output_mode="full", use_tqdm=False
-            )
-
-    beams = _table_reference(logits, width)
-    assert [tuple(s.tokens[-3:]) for s in output.sequences] == [path for path, _ in beams]
-    assert [s.cum_logprob for s in output.sequences] == pytest.approx(
-        [score for _, score in beams], abs=1e-5
-    )
+        for size in (1, 4, 2):
+            logits.clear()
+            with patch.object(LogitsProcessor, "forward", observe):
+                outputs = llm.beam_search(
+                    [{"prompt_token_ids": ids} for ids in prompts[:size]],
+                    params,
+                    output_mode="full",
+                    use_tqdm=False,
+                )
+            # Prefill has one row per prompt. Decode has one row per beam.
+            steps = [scores.unflatten(0, (size, -1)) for scores in logits]
+            assert len(outputs) == size
+            for i, output in enumerate(outputs):
+                beams = _table_reference([step[i] for step in steps], width)
+                assert [tuple(s.tokens) for s in output.sequences] == [
+                    (*prompts[i], *path) for path, _ in beams
+                ]
+                assert [s.cum_logprob for s in output.sequences] == pytest.approx(
+                    [score for _, score in beams], abs=1e-5
+                )
 
 
 @pytest.mark.timeout(900)  # type: ignore[misc]

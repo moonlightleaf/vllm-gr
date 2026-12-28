@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from msgspec.structs import replace
 
-from tests.helpers.beam_requests import make_batch_request
+from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
 from tests.helpers.cuda_platform import CudaGRPlatform
 from tests.helpers.gr_config import SchedulerConfigStub, fixed_beam_mapping
 from tests.helpers.qwen35_kv import qwen35_model_config
@@ -216,7 +216,6 @@ def test_reject_unsupported_runtime(
     [
         ("max_decode_steps", 9, "max_decode_steps"),
         ("sid_stage_vocab", True, "sid_stage_vocab"),
-        ("beam_batch_sizes", [1, 2], "beam_batch_sizes"),
         ("beam_graph_enabled", True, "graphs"),
         ("prefill_graph_enabled", True, "graphs"),
         ("dense_prefill", "fa2", "dense prefill"),
@@ -243,6 +242,7 @@ def test_reject_hybrid_decode_candidate_schedule(monkeypatch: pytest.MonkeyPatch
 def test_hybrid_table_requires_fixed_three_step_search(monkeypatch: pytest.MonkeyPatch) -> None:
     table = fixed_beam_mapping("/tmp/table.safetensors")["gr"]["constraint_table"]
     deployment = dict(
+        beam_batch_sizes=[1, 2],
         max_decode_steps=3,
         beam_width=[4] * 3,
         candidate_width=[4] * 3,
@@ -251,9 +251,10 @@ def test_hybrid_table_requires_fixed_three_step_search(monkeypatch: pytest.Monke
     )
     config = _config(monkeypatch, deployment=deployment)
     validate_gr_execution_config(config)
-    validate_gr_request(make_batch_request(3), config=config)
-    with pytest.raises(ValueError, match="depth"):
-        validate_gr_request(make_batch_request(2), config=config)
+    for make_request in (make_batch_request, make_multi_batch_request):
+        validate_gr_request(make_request(3), config=config)
+        with pytest.raises(ValueError, match="depth"):
+            validate_gr_request(make_request(2), config=config)
     with pytest.raises(ValueError, match="max_decode_steps=3"):
         validate_gr_execution_config(
             _config(monkeypatch, deployment={**deployment, "max_decode_steps": 8})
@@ -374,6 +375,26 @@ def test_hybrid_checks_actual_search_width(
         validate_gr_request(
             replace(request, beam_params=replace(request.beam_params, **overrides)), config=config
         )
+
+
+@pytest.mark.parametrize("max_steps", [1, 3])  # type: ignore[misc]
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_hybrid_admits_only_listed_prompt_counts(
+    monkeypatch: pytest.MonkeyPatch, max_steps: int, moe: bool
+) -> None:
+    config = _config(
+        monkeypatch, moe=moe, deployment={"max_decode_steps": max_steps, "beam_batch_sizes": [2, 4]}
+    )
+    validate_gr_execution_config(config)
+    request = make_multi_batch_request(max_steps)
+    validate_gr_request(request, config=config)
+    with pytest.raises(ValueError, match="batch size"):
+        validate_gr_request(make_batch_request(max_steps), config=config)
+    sampling_params = request.items[1].request.sampling_params
+    assert sampling_params is not None
+    sampling_params.extra_args = {"user_kv": {}}
+    with pytest.raises(ValueError, match="User KV"):
+        validate_gr_request(request, config=config)
 
 
 @pytest.mark.parametrize("max_steps", [1, 3])  # type: ignore[misc]

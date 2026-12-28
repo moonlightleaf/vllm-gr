@@ -130,7 +130,8 @@ def test_onela_workspace_accounts_only_consumed_steps(
     layers = text.layer_types.count("linear_attention")
     record_bytes = 2 * (2 * hk * k + hv * v) + 4 * (hv + hv * v + hk * k)
     # One int32 path and one bool mask per input, shared by every layer.
-    expected = (budget - 2) * width * (layers * record_bytes + 5)
+    # Reserve one int32 prompt slot per possible GDN group even at capacity one.
+    expected = (budget - 2) * width * (layers * record_bytes + 5) + layers * 4
     storage = runner._gr_onela_workspace
     assert len(storage.history) == layers
     assert storage.history[0].key.shape == (budget - 2, 1, width, hk, k)

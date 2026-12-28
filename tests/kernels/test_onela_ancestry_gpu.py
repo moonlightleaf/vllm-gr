@@ -47,3 +47,23 @@ def test_unwritten_or_out_of_range_parent(bad: int) -> None:
     assert result.tolist() == [[[-1], [0], [-1]]]
     assert active.tolist() == [[False, True, False]]
     assert error.item() == 6
+
+
+def test_parent_links_and_failures_are_local_to_each_prompt() -> None:
+    parents = torch.full((2, 4, 3), -1, device="cuda", dtype=torch.int32)
+    written = torch.empty((4, 3), device="cuda", dtype=torch.bool)
+    paths = torch.empty((2, 3, 2), device="cuda", dtype=torch.int32)
+    error = torch.zeros(2, device="cuda", dtype=torch.int32)
+    active = torch.tensor([[True, False, True], [True, True, True]], device="cuda")
+    resolve_onela_parents(parents, active, written, paths, error, 0, 6)
+    parents[:, 1] = torch.tensor([[2, 0, 2], [1, 1, 0]], device="cuda")
+    active.fill_(True)
+    resolve_onela_parents(parents, active, written, paths, error, 1, 6)
+    assert error.tolist() == [0, 0]
+    assert written.tolist() == [[True, False, True], [True] * 3, [True] * 3, [True] * 3]
+    # Parent 3 would alias the next request if indexed across a flat batch.
+    parents[:, 2] = torch.tensor([[3, 1, 0], [1, 2, 2]], device="cuda")
+    result = resolve_onela_parents(parents, active, written, paths, error, 2, 6)
+    assert result.tolist() == [[[-1, -1], [0, 1], [2, 0]], [[1, 1], [0, 2], [0, 2]]]
+    assert active.tolist() == [[False, True, True], [True] * 3]
+    assert error.tolist() == [6, 0]

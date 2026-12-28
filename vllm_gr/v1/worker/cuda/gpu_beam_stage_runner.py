@@ -50,6 +50,7 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     unconstrained_topk_mcap_out as unconstrained_topk_out,
 )
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
+from vllm_gr.v1.beam.admission import validate_gr_batch_size
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -780,7 +781,9 @@ class GPUBeamStageRunner:
         bind_device_inputs(prepared, self)
         if self.onela is not None:
             self.onela.prepare(
-                self.beam.state, self.execution_mask.view(1, -1), entry.metadata.decode_step
+                self.beam.state,
+                self.execution_mask.view(len(self.bindings), -1),
+                entry.metadata.decode_step,
             )
 
     def capture_forward(self) -> Any:
@@ -1392,17 +1395,17 @@ def get_stage_runner(
     if worker.model_config.is_hybrid:
         if getattr(worker, "_gr_beam_kv_cache_mapping", None) is None:
             raise ValueError("Hybrid Beam requires initialized KV cache bindings")
+        validate_gr_batch_size(cfg, len(m.request_ids))
         if (
             for_startup_capture
             or not worker.model_config.enforce_eager
             or (unconstrained and backend is not None)
             or (not unconstrained and m.beam_params.max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS)
             or m.kind is not GRStageKind.PREFILL
-            or len(m.request_ids) != 1
             or m.beam_params.dynamic_beam_widths is not None
             or m.beam_params.per_parent_beam_widths is not None
         ):
-            raise ValueError("Hybrid GR requires single-request fixed-width eager execution")
+            raise ValueError("Hybrid GR requires fixed-width eager execution")
     else:
         groups = worker.kv_cache_config.kv_cache_groups
         if len(groups) != 1:

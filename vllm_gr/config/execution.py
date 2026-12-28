@@ -74,13 +74,9 @@ def _validate_hybrid_config(config: Any, execution_mode: BeamExecutionMode) -> N
         widths = (gr.beam_max_width,)
     else:
         raise ValueError("Hybrid Beam requires constraint_mode='none' or 'table'")
-    if (
-        deployment.beam_batch_sizes != (1,)
-        or deployment.beam_width != widths
-        or deployment.candidate_width != deployment.beam_width
-    ):
+    if deployment.beam_width != widths or deployment.candidate_width != widths:
         raise ValueError(
-            "Hybrid Beam requires beam_batch_sizes=[1] and fixed candidate_width=beam_width "
+            "Hybrid Beam requires fixed candidate_width=beam_width "
             "with three entries for a constraint table or one for unconstrained search"
         )
     if (

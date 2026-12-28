@@ -63,8 +63,6 @@ def _reject_candidate_width_below_dynamic_schedule(
 
 def _validate_hybrid_request(request: BeamBatchRequest, gr_config: GRConfig) -> None:
     params = request.beam_params
-    if len(request.items) != 1:
-        raise ValueError("Hybrid Beam requires a single text prompt")
     if (
         params.beam_width != gr_config.beam_max_width
         or params.candidate_width not in (None, params.beam_width)
@@ -72,9 +70,10 @@ def _validate_hybrid_request(request: BeamBatchRequest, gr_config: GRConfig) -> 
         or params.per_parent_beam_widths is not None
     ):
         raise ValueError("Hybrid Beam requires fixed beam_width and candidate_width")
-    sampling_params = request.items[0].request.sampling_params
-    if USER_KV_EXTRA_ARG in (getattr(sampling_params, "extra_args", None) or {}):
-        raise ValueError("Hybrid Beam does not support User KV")
+    for item in request.items:
+        sampling_params = item.request.sampling_params
+        if USER_KV_EXTRA_ARG in (getattr(sampling_params, "extra_args", None) or {}):
+            raise ValueError("Hybrid Beam does not support User KV")
 
 
 def validate_gr_submission_route(request: BeamBatchRequest, config: Any) -> None:

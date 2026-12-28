@@ -288,16 +288,19 @@ def initialize_beam_postprocess_workspaces(
     # Uniform models retain the protocol ceiling across allowed batch shapes.
     # Hybrid models reserve only the admitted deployment capacity.
     model_config = getattr(runner, "model_config", None)
-    default_max_batch = (
-        max(gr_cfg.deployment.beam_batch_sizes)
-        if getattr(model_config, "is_hybrid", False)
-        else max(SUPPORTED_BEAM_BATCH_SIZES)
-    )
-    resolved_max_batch = (
-        int(max_batch)
-        if max_batch is not None
-        else int(getattr(context, "max_batch", default_max_batch))
-    )
+    if getattr(model_config, "is_hybrid", False):
+        sizes = admitted_decode_batch_sizes(
+            gr_cfg, runner.vllm_config.scheduler_config, max_batch=max_batch
+        )
+        if not sizes:
+            raise ValueError("No configured Hybrid Beam batch size fits the scheduler limit")
+        resolved_max_batch = max(sizes)
+    else:
+        resolved_max_batch = (
+            int(max_batch)
+            if max_batch is not None
+            else int(getattr(context, "max_batch", max(SUPPORTED_BEAM_BATCH_SIZES)))
+        )
     dtype = getattr(model_config, "dtype", None)
     if not isinstance(dtype, torch.dtype):
         raise RuntimeError(

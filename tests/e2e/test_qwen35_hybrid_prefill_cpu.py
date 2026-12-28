@@ -101,26 +101,28 @@ def test_prefill_crosses_noncontiguous_blocks() -> None:
             for i, name in enumerate(("first", "full", "last"))
         ],
     )
-    request = SimpleNamespace(block_ids=([8], [5, 2, 7], [9]))
-    stage = SimpleNamespace(kv_blocks=((5, 2, 7),))
-    output = SimpleNamespace(scheduled_new_reqs=[request])
-    setattr(output, GR_STAGE_OUTPUT_ATTR, {"req": stage})
+    long = SimpleNamespace(req_id="long", prompt_len=9, block_ids=([8], [5, 2, 7], [9]))
+    short = SimpleNamespace(req_id="short", prompt_len=2, block_ids=([3], [6], [4]))
+    stage = SimpleNamespace(request_ids=("long", "short"), kv_blocks=((5, 2, 7), (6,)))
+    output = SimpleNamespace(scheduled_new_reqs=[long, short])
+    setattr(output, GR_STAGE_OUTPUT_ATTR, {"long": stage})
+    native_ids = ["short", "long"]
     full = SimpleNamespace(
-        num_actual_tokens=9,
+        num_actual_tokens=11,
         block_size=4,
-        block_table=torch.tensor([[5, 2, 7, 0]]),
-        slot_mapping=torch.tensor([20, 21, 22, 23, 8, 9, 10, 11, 28]),
+        block_table=torch.tensor([[6, 0, 0, 0], [5, 2, 7, 0]]),
+        slot_mapping=torch.tensor([24, 25, 20, 21, 22, 23, 8, 9, 10, 11, 28]),
     )
     metadata = {
-        "first": SimpleNamespace(num_prefill_tokens=9, prefill_state_indices=torch.tensor([8])),
+        "first": SimpleNamespace(num_prefill_tokens=11, prefill_state_indices=torch.tensor([3, 8])),
         "full": full,
-        "last": SimpleNamespace(num_prefill_tokens=9, prefill_state_indices=torch.tensor([9])),
+        "last": SimpleNamespace(num_prefill_tokens=11, prefill_state_indices=torch.tensor([4, 9])),
     }
-    parity._check_prefill_cache(mapping, output, metadata, 9, 4)
-    full.slot_mapping[4] = 24  # Incorrectly assume adjacent physical pages.
+    parity._check_prefill_cache(mapping, output, metadata, native_ids, 4)
+    full.slot_mapping[6] = 24  # Incorrectly assume adjacent physical pages.
     with pytest.raises(AssertionError):
-        parity._check_prefill_cache(mapping, output, metadata, 9, 4)
-    full.slot_mapping[4] = 8
-    metadata["last"].prefill_state_indices[0] = 8
+        parity._check_prefill_cache(mapping, output, metadata, native_ids, 4)
+    full.slot_mapping[6] = 8
+    metadata["last"].prefill_state_indices = torch.tensor([9, 4])  # Caller order.
     with pytest.raises(AssertionError):
-        parity._check_prefill_cache(mapping, output, metadata, 9, 4)
+        parity._check_prefill_cache(mapping, output, metadata, native_ids, 4)

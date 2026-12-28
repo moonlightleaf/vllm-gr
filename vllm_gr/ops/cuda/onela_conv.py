@@ -13,6 +13,8 @@ def _onela_conv_kernel(
     Weight,
     Bias,
     Tail,
+    PromptSlots,
+    num_slots,
     Log,
     Ancestors,
     Active,
@@ -46,6 +48,11 @@ def _onela_conv_kernel(
         tl.store(dst, 0.0, mask=mask)
         return
 
+    if HISTORY < 3:
+        slot = tl.load(PromptSlots + request).to(tl.int64)
+        if (slot <= 0) | (slot >= num_slots):
+            tl.store(dst, float("nan"), mask=mask)
+            return
     if Bias is None:
         acc = tl.zeros((BLOCK,), dtype=tl.float32)
     else:
@@ -58,7 +65,7 @@ def _onela_conv_kernel(
     # retain their physical capacity even when selection changes the width.
     for tap in tl.static_range(3):
         if tap < 3 - HISTORY:
-            src = Tail + request * stride_tail_b + c * stride_tail_c
+            src = Tail + slot * stride_tail_b + c * stride_tail_c
             src += (HISTORY + tap) * tl.cast(stride_tail_t, tl.int64)
         else:
             step = tl.cast(steps, tl.int64) + tap - 3
@@ -86,11 +93,15 @@ def onela_conv1d(
     raw_history: torch.Tensor,
     ancestors: torch.Tensor,
     active: torch.Tensor,
+    *,
+    prompt_slots: torch.Tensor,
 ) -> torch.Tensor:
     """Apply depthwise convolution and SiLU to BF16 QKV rows [B * W, C].
 
-    The prompt tail [B, C, 3] and previous raw inputs [T, B, capacity, C]
-    are read-only. The caller owns all history writes. Each ancestors[b, w, t]
+    The native tail pool [pages, C, 3] and previous raw inputs
+    [T, B, capacity, C] are read-only. Each prompt_slots[b] selects
+    a non-null page in this layer's GDN group.
+    The caller owns all history writes. Each ancestors[b, w, t]
     indexes a written row of raw_history[t, b] on the current branch. For
     DynamicBeamState use parent_history[:, :, 1:num_generated_tokens], which
     excludes the Prefill root. Direct parent links must be resolved first.
@@ -99,63 +110,107 @@ def onela_conv1d(
     without reading ancestors. An out-of-capacity index in a live window
     yields NaN for that row without reading another request's storage.
     """
-    values: tuple[torch.Tensor, ...] = (raw, weight, tail, raw_history)
-    if bias is not None:
-        values += (bias,)
-    if not raw.is_cuda or any(t.device != raw.device for t in (*values, ancestors, active)):
+    device = tail.device
+    if not tail.is_cuda or any(t.device != device for t in (raw_history, ancestors, active)):
         raise ValueError("OneLA inputs must share one CUDA device")
     if (
-        any(t.dtype != torch.bfloat16 for t in values)
+        tail.dtype != torch.bfloat16
+        or raw_history.dtype != torch.bfloat16
         or ancestors.dtype not in (torch.int32, torch.int64)
         or active.dtype != torch.bool
     ):
         raise ValueError("OneLA expects BF16 values, integer ancestors and a bool mask dtype")
-    if raw.ndim != 2 or active.ndim != 2 or raw_history.ndim != 4:
+    if active.ndim != 2 or raw_history.ndim != 4:
         raise ValueError("Invalid OneLA input shape")
     batch, width = active.shape
+    if (
+        prompt_slots.shape != (batch,)
+        or prompt_slots.dtype != torch.int32
+        or prompt_slots.device != device
+        or not prompt_slots.is_contiguous()
+    ):
+        raise ValueError("Invalid OneLA convolution prompt slots")
     steps, _, capacity, channels = raw_history.shape
     if (
         min(batch, width, channels) < 1
         or (steps > 0 and capacity < 1)
         or raw_history.size(1) != batch
         or ancestors.shape != (batch, width, steps)
-        or raw.shape != (batch * width, channels)
-        or weight.shape != (channels, 4)
-        or (bias is not None and bias.shape != (channels,))
-        or tail.shape != (batch, channels, 3)
+        or tail.ndim != 3
+        or tail.size(0) < 2
+        or tail.shape[1:] != (channels, 3)
     ):
         raise ValueError("Incompatible OneLA convolution shapes")
+    if active.stride(1) != 1 or not raw_history.is_contiguous():
+        raise ValueError("Invalid OneLA convolution strides")
+
+    with torch.accelerator.device_index(tail.get_device()):
+        return _onela_conv1d_bound(
+            raw, weight, bias, tail, raw_history, ancestors, active, prompt_slots=prompt_slots
+        )
+
+
+def _onela_conv1d_bound(
+    raw: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    tail: torch.Tensor,
+    raw_history: torch.Tensor,
+    ancestors: torch.Tensor,
+    active: torch.Tensor,
+    *,
+    prompt_slots: torch.Tensor,
+) -> torch.Tensor:
+    """Check live inputs and launch with validated storage on the current device."""
+    device = tail.device
+    batch, width, steps = ancestors.shape
+    # Bound layers reuse the entire log. Only the resolved path prefix is readable.
+    capacity, channels = raw_history.size(2), raw_history.size(3)
     if (
-        raw.stride(1) != 1
-        or active.stride(1) != 1
-        or not raw_history.is_contiguous()
-        or (bias is not None and not bias.is_contiguous())
+        raw.device != device
+        or weight.device != device
+        or (bias is not None and bias.device != device)
     ):
+        raise ValueError("OneLA inputs must share one CUDA device")
+    if (
+        raw.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or (bias is not None and bias.dtype != torch.bfloat16)
+    ):
+        raise ValueError("Invalid OneLA convolution dtype")
+    if (
+        raw.shape != (batch * width, channels)
+        or weight.shape != (channels, 4)
+        or (bias is not None and bias.shape != (channels,))
+    ):
+        raise ValueError("Incompatible OneLA convolution shapes")
+    if raw.stride(1) != 1 or (bias is not None and not bias.is_contiguous()):
         raise ValueError("Invalid OneLA convolution strides")
 
     out = raw.new_empty(raw.shape)
     block = 256
-    with torch.accelerator.device_index(raw.get_device()):
-        _onela_conv_kernel[(batch * width, triton.cdiv(channels, block))](
-            raw,
-            weight,
-            bias,
-            tail,
-            raw_history,
-            ancestors,
-            active,
-            out,
-            batch,
-            width,
-            capacity,
-            steps,
-            raw.stride(0),
-            *weight.stride(),
-            *tail.stride(),
-            *ancestors.stride(),
-            active.stride(0),
-            CHANNELS=channels,
-            HISTORY=min(steps, 3),
-            BLOCK=block,
-        )
+    _onela_conv_kernel[(batch * width, triton.cdiv(channels, block))](
+        raw,
+        weight,
+        bias,
+        tail,
+        prompt_slots,
+        tail.size(0),
+        raw_history,
+        ancestors,
+        active,
+        out,
+        batch,
+        width,
+        capacity,
+        steps,
+        raw.stride(0),
+        *weight.stride(),
+        *tail.stride(),
+        *ancestors.stride(),
+        active.stride(0),
+        CHANNELS=channels,
+        HISTORY=min(steps, 3),
+        BLOCK=block,
+    )
     return out

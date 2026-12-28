@@ -58,7 +58,12 @@ def _native(
 def test_native_window(steps: int, width: int, capacity: int) -> None:
     torch.manual_seed(73)
     batch, channels = 2, 6144
-    tail = _rand(batch, channels, 3) if steps % 2 else _rand(batch, 3, channels).transpose(1, 2)
+    slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+    tail = (
+        _rand(batch + 1, channels, 3)
+        if steps % 2
+        else _rand(batch + 1, 3, channels).transpose(1, 2)
+    )
     raw = _rand(batch * width, channels + 2048)[:, :channels]
     weight = _rand(channels, 4)
     bias = _rand(channels) if steps % 2 else None
@@ -73,16 +78,16 @@ def test_native_window(steps: int, width: int, capacity: int) -> None:
     raw[~active.flatten()] = torch.nan
 
     # Roll all previous frames into a private window, oldest first.
-    window = tail.transpose(1, 2)[:, None].expand(batch, width, 3, channels)
+    window = tail[1:].transpose(1, 2)[:, None].expand(batch, width, 3, channels)
     requests = torch.arange(batch, device="cuda")[:, None]
     for step in range(steps):
         frame = log[step, requests, path[:, :, step].clamp_min(0)]
         window = torch.cat((window[:, :, 1:], frame.unsqueeze(2)), dim=2)
     expected = _native(raw, weight, bias, window)
     expected[~active.flatten()] = 0
-    inputs = (raw, tail, log, path, active)
+    inputs = (raw, tail, log, path, active, slots)
     before = tuple(t.clone() for t in inputs)
-    actual = onela_conv1d(raw, weight, bias, tail, log, path, active)
+    actual = onela_conv1d(raw, weight, bias, tail, log, path, active, prompt_slots=slots)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(inputs, before, rtol=0, atol=0, equal_nan=True)
 
@@ -105,10 +110,11 @@ def test_dynamic_beam_paths(width: int, next_width: int) -> None:
         )
 
     state.initialize(candidates(batch, width), width)
-    tail = _rand(batch, 3, channels)
+    slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+    tail = _rand(batch + 1, 3, channels)
     weight = _rand(channels, 4)
     log = tail.new_full((2, batch, capacity, channels), torch.nan)
-    windows = tail[:, None].expand(batch, width, 3, channels)
+    windows = tail[1:, None].expand(batch, width, 3, channels)
     raw = _rand(batch * width, channels)
 
     # Exercise two consecutive selections at the operator boundary. Following
@@ -123,38 +129,52 @@ def test_dynamic_beam_paths(width: int, next_width: int) -> None:
         path = state.parent_history[:, :, 1 : state.num_generated_tokens]
         raw = _rand(batch * keep, channels)
         actual = onela_conv1d(
-            raw, weight, None, tail.transpose(1, 2), log[:step], path, torch.isfinite(state.scores)
+            raw,
+            weight,
+            None,
+            tail.transpose(1, 2),
+            log[:step],
+            path,
+            torch.isfinite(state.scores),
+            prompt_slots=slots,
         )
         torch.testing.assert_close(actual, _native(raw, weight, None, windows), rtol=0, atol=0)
 
 
 def test_invalid_ancestors_do_not_cross_requests() -> None:
-    raw, weight, tail, log = _rand(2, 256), _rand(256, 4), _rand(2, 256, 3), _rand(1, 2, 2, 256)
+    raw, weight, tail, log = _rand(2, 256), _rand(256, 4), _rand(3, 256, 3), _rand(1, 2, 2, 256)
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     path = torch.tensor([[[2]], [[-1]]], device="cuda", dtype=torch.int32)
     active = torch.ones((2, 1), device="cuda", dtype=torch.bool)
-    result = onela_conv1d(raw, weight, None, tail, log, path, active)
+    result = onela_conv1d(raw, weight, None, tail, log, path, active, prompt_slots=slots)
     assert result.isnan().all()
     active.zero_()
-    assert not onela_conv1d(raw, weight, None, tail, log, path, active).any()
+    assert not onela_conv1d(raw, weight, None, tail, log, path, active, prompt_slots=slots).any()
 
 
 def test_reject_malformed_inputs() -> None:
-    raw, weight, tail, log = _rand(2, 256), _rand(256, 4), _rand(1, 256, 3), _rand(1, 1, 2, 256)
+    raw, weight, tail, log = _rand(2, 256), _rand(256, 4), _rand(2, 256, 3), _rand(1, 1, 2, 256)
+    slots = torch.ones(1, device="cuda", dtype=torch.int32)
     path = torch.zeros((1, 2, 1), device="cuda", dtype=torch.int32)
     active = torch.ones((1, 2), device="cuda", dtype=torch.bool)
     with pytest.raises(ValueError, match="shape"):
-        onela_conv1d(raw, weight, None, tail, log[:0], path, active)
+        onela_conv1d(raw, weight, None, tail, log[:0], path, active, prompt_slots=slots)
     with pytest.raises(ValueError, match="shape"):
-        onela_conv1d(raw, weight[:, :3], None, tail, log, path, active)
+        onela_conv1d(raw, weight[:, :3], None, tail, log, path, active, prompt_slots=slots)
     with pytest.raises(ValueError, match="shape"):
-        onela_conv1d(raw, weight, _rand(255), tail, log, path, active)
+        onela_conv1d(raw, weight, _rand(255), tail, log, path, active, prompt_slots=slots)
     with pytest.raises(ValueError, match="dtype"):
-        onela_conv1d(raw, weight.float(), None, tail, log, path, active)
+        onela_conv1d(raw, weight.float(), None, tail, log, path, active, prompt_slots=slots)
     with pytest.raises(ValueError, match="dtype"):
-        onela_conv1d(raw, weight, None, tail, log, path.float(), active)
+        onela_conv1d(raw, weight, None, tail, log, path.float(), active, prompt_slots=slots)
     with pytest.raises(ValueError, match="device"):
-        onela_conv1d(raw, weight, None, tail, log, path, active.cpu())
+        onela_conv1d(raw, weight, None, tail, log, path, active.cpu(), prompt_slots=slots)
     with pytest.raises(ValueError, match="stride"):
-        onela_conv1d(_rand(256, 2).T, weight, None, tail, log, path, active)
+        onela_conv1d(_rand(256, 2).T, weight, None, tail, log, path, active, prompt_slots=slots)
     with pytest.raises(ValueError, match="stride"):
-        onela_conv1d(raw, weight, None, tail, _rand(1, 1, 2, 512)[..., ::2], path, active)
+        onela_conv1d(
+            raw, weight, None, tail, _rand(1, 1, 2, 512)[..., ::2], path, active, prompt_slots=slots
+        )
+    for bad in (slots.float(), slots.cpu(), slots.expand(2), slots.view(1, 1)):
+        with pytest.raises(ValueError, match="prompt slots"):
+            onela_conv1d(raw, weight, None, tail, log, path, active, prompt_slots=bad)

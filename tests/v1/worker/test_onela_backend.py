@@ -28,10 +28,13 @@ _CPU = torch.device("cpu")
 def test_compact_workspace_prefix(batch: int, tokens: int) -> None:
     from vllm_gr.v1.worker.cuda.onela_backend import OneLAWorkspace
 
-    storage = OneLAWorkspace(_SPEC, 3, 8, _CPU, max_batch=4)
+    storage = OneLAWorkspace(_SPEC, 3, 8, _CPU, batch_sizes=(1, 2, 4))
     assert storage.history.keys() == {1}
     assert storage.history[1].delta.shape == (6, 4, 3, 4, 16)
-    written, paths, records = storage.view(batch, 3, tokens)
+    view = storage.view(batch, 3, tokens)
+    storage.view(1, 3, 2)
+    assert storage.view(batch, 3, tokens) is view
+    written, paths, records = view
     slots = tokens - 2
     assert written.shape == (slots * batch, 3)
     assert paths.shape == (batch, 3, slots)
@@ -54,8 +57,8 @@ def test_compact_workspace_prefix(batch: int, tokens: int) -> None:
 def test_workspace_rejects_overcommit_and_incompatible_binding() -> None:
     from vllm_gr.v1.worker.cuda.onela_backend import OneLAWorkspace
 
-    storage = OneLAWorkspace(_SPEC, 3, 8, _CPU, max_batch=4)
-    for batch, width, tokens in ((5, 3, 2), (2, 2, 5), (1, 3, 9), (1, 3, 1)):
+    storage = OneLAWorkspace(_SPEC, 3, 8, _CPU, batch_sizes=(1, 2, 4))
+    for batch, width, tokens in ((3, 3, 2), (5, 3, 2), (2, 2, 5), (1, 3, 9), (1, 3, 1)):
         with pytest.raises(ValueError, match="OneLA request"):
             storage.view(batch, width, tokens)
 
@@ -81,27 +84,122 @@ def test_workspace_rejects_overcommit_and_incompatible_binding() -> None:
 def test_decode_uses_the_convolution_weight_bound_during_forward(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from contextlib import nullcontext
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     from vllm_gr.v1.worker.cuda import onela_backend
 
-    storage = onela_backend.OneLAWorkspace(_SPEC, 3, 3, _CPU, max_batch=1)
+    storage = onela_backend.OneLAWorkspace(_SPEC, 3, 3, _CPU, batch_sizes=(1,))
     layer = SimpleNamespace(
         kv_cache=(torch.empty(2, 3, 96), torch.empty(2, 4, 16, 8)),
         conv1d=SimpleNamespace(weight=torch.empty(96, 1, 4), bias=None),
         A_log=torch.empty(4),
         dt_bias=torch.empty(4),
     )
-    proxy = onela_backend.OneLALayer(layer, 1, storage.history[1])
+    slots = storage.prompt_slots.fill_(1)
+    proxy = onela_backend.OneLALayer(layer, slots, storage.history[1])
     # The offloader may substitute device weights only inside forward().
     layer.conv1d.weight = torch.zeros_like(layer.conv1d.weight)
+    monkeypatch.setattr(torch.accelerator, "device_index", nullcontext)
     conv = Mock()
-    monkeypatch.setattr(onela_backend, "onela_conv1d", conv)
-    monkeypatch.setattr(onela_backend, "onela_gdn_decode", Mock())
+    monkeypatch.setattr(onela_backend, "_onela_conv1d_bound", conv)
+    gdn = Mock()
+    monkeypatch.setattr(onela_backend, "_onela_gdn_decode_bound", gdn)
     proxy.pending = (torch.ones(1, 3, dtype=torch.bool), storage.paths.view(1, 3, 1)[:, :, :0])
     x = torch.empty(3, 96)
     proxy._forward_core(x, x, x, x)
+    assert conv.call_args.kwargs["prompt_slots"] is gdn.call_args.kwargs["prompt_slots"] is slots
     assert conv.call_args.args[1].data_ptr() == layer.conv1d.weight.data_ptr()
+    assert conv.call_args.args[4] is proxy.records.raw
     with pytest.raises(RuntimeError, match="no pending"):
         proxy._forward_core(x, x, x, x)
+
+
+@pytest.mark.parametrize("capacity,size", [(1, 1), (4, 1), (4, 2), (4, 3)])  # type: ignore[misc]
+def test_prefill_binds_each_gdn_group_in_logical_batch_order(
+    capacity: int, size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.utils import torch_utils
+
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch, OneLAWorkspace
+
+    spec = BeamModelSpec(
+        "Qwen3_5ForCausalLM",
+        "qwen3_5_text",
+        False,
+        (*_SPEC.layers, GDNLayerSpec(2, 2, 4, 8, 16, 4), GDNLayerSpec(3, 2, 4, 8, 16, 4)),
+    )
+    storage = OneLAWorkspace(spec, 3, 8, _CPU, batch_sizes=tuple(range(1, capacity + 1)))
+    upload = Mock(wraps=torch_utils.async_tensor_h2d)
+    monkeypatch.setattr(torch_utils, "async_tensor_h2d", upload)
+    entries = [
+        SimpleNamespace(layer_idx=i, layer_name=str(i), kv_cache_group_id=g)
+        for i, g in enumerate((1, 2, 0, 2))
+    ]
+    native = {
+        name: SimpleNamespace(kv_cache=(torch.empty(10, 3, 96), torch.empty(10, 4, 16, 8)))
+        for name in ("1", "2", "3")
+    }
+    worker = SimpleNamespace(
+        model_config=SimpleNamespace(mrope_num_dims=3),
+        compilation_config=SimpleNamespace(static_forward_context=native),
+        kv_cache_config=SimpleNamespace(num_blocks=10),
+        _gr_onela_workspace=storage,
+        _gr_beam_kv_cache_mapping=SimpleNamespace(
+            groups=range(3),
+            full_attention_group_id=1,
+            layers=entries,
+        ),
+    )
+    a = SimpleNamespace(
+        req_id="a", prompt_len=17, num_computed_tokens=0, block_ids=([5], [3, 4], [2])
+    )
+    b = SimpleNamespace(req_id="b", prompt_len=1, num_computed_tokens=0, block_ids=([1], [6], [9]))
+    c = SimpleNamespace(req_id="c", prompt_len=2, num_computed_tokens=0, block_ids=([3], [7], [6]))
+    requests = [a, b, c][:size]
+    output = SimpleNamespace(
+        scheduled_new_reqs=requests[1:] + requests[:1],
+        num_scheduled_tokens={r.req_id: r.prompt_len for r in requests},
+    )
+    stage = SimpleNamespace(
+        request_ids=tuple(r.req_id for r in requests),
+        beam_params=SimpleNamespace(beam_width=3, max_tokens=3),
+    )
+    batch = OneLABatch.from_prefill(worker, output, stage)
+    upload.assert_called_once()
+    table = upload.call_args.kwargs["out"]
+    assert table.shape == (2, size) and table.is_contiguous()
+    assert table.data_ptr() == storage.prompt_slots.data_ptr()
+    assert batch.paths.shape == (size, 3, 1)
+    first, second = batch.layers["1"].prompt_slots, batch.layers["2"].prompt_slots
+    assert first.tolist() == [2, 9, 6][:size]
+    assert second.tolist() == [5, 1, 3][:size]
+    assert first is batch.layers["3"].prompt_slots
+    assert first.data_ptr() == table[1].data_ptr()
+    assert second.data_ptr() == table[0].data_ptr()
+    for name, layer in batch.layers.items():
+        conv, ssm = native[name].kv_cache
+        assert layer.state.data_ptr() == ssm.data_ptr()
+        assert layer.conv.data_ptr() == conv.data_ptr()
+
+    for bad in ([0], [10], [], [8, 9]):
+        a.block_ids = ([5], [3, 4], bad)
+        with pytest.raises(ValueError, match="GDN"):
+            OneLABatch.from_prefill(worker, output, stage)
+    a.block_ids = ([5], [3, 4], [2])
+    if size > 1:
+        b.block_ids = ([1], [6], [2])
+        with pytest.raises(ValueError, match="distinct"):
+            OneLABatch.from_prefill(worker, output, stage)
+        b.block_ids = ([1], [6], [9])
+    output.num_scheduled_tokens["a"] = 0
+    with pytest.raises(ValueError, match="complete prompt"):
+        OneLABatch.from_prefill(worker, output, stage)
+    for scheduled in (requests[1:], [a, a], [a, b, a]):
+        output.scheduled_new_reqs = scheduled
+        with pytest.raises(ValueError, match="native Prefill"):
+            OneLABatch.from_prefill(worker, output, stage)

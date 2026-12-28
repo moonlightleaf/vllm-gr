@@ -1552,12 +1552,15 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
 
 @pytest.fixture
 def hybrid_decode_worker(qwen35_worker):
+    return _load_hybrid_decode_worker(qwen35_worker)
+
+
+def _load_hybrid_decode_worker(worker):
     from tests.helpers.gr_config import update_worker_config
     from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
         make_load_model_with_beam_postprocess_workspace,
     )
 
-    worker = qwen35_worker
     del worker._beam_postprocess_workspaces
     update_worker_config(worker, beam_max_decode_steps=3)
     for name, layer in worker.compilation_config.static_forward_context.items():
@@ -1568,6 +1571,93 @@ def hybrid_decode_worker(qwen35_worker):
     load = make_load_model_with_beam_postprocess_workspace(lambda _: None)
     load(worker)
     return worker
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize(
+    "sizes,limit,active,expected",
+    [
+        ((1, 2, 4), 3, None, 2),
+        ((1, 2, 4), 4, 1, 1),
+        ((1, 4), 4, None, 4),
+        ((4,), 3, None, None),
+    ],
+)
+def test_hybrid_pools_share_admitted_capacity(qwen35_worker, sizes, limit, active, expected):
+    from tests.helpers.gr_config import set_deployment
+
+    worker = qwen35_worker
+    set_deployment(worker.vllm_config, beam_batch_sizes=sizes)
+    scheduler = worker.vllm_config.scheduler_config
+    scheduler.max_num_seqs = limit
+    scheduler.max_num_active_seqs = active
+    if expected is None:
+        with pytest.raises(ValueError, match="scheduler limit"):
+            _load_hybrid_decode_worker(worker)
+        assert not hasattr(worker, "_beam_postprocess_workspaces")
+        return
+    _load_hybrid_decode_worker(worker)
+    pool = worker._beam_postprocess_workspaces
+    storage = worker._gr_onela_workspace
+    assert pool.require(pool.keys[0]).max_batch == expected
+    assert worker._gr_hybrid_beam_context.max_batch == storage.max_batch == expected
+    for size in (1, 2, 4):
+        if size in sizes and size <= expected:
+            assert storage.view(size, 4, 3)[1].shape == (size, 4, 1)
+        else:
+            with pytest.raises(ValueError, match="OneLA request"):
+                storage.view(size, 4, 3)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_hybrid_decode_checks_live_inputs_after_binding(hybrid_decode_worker):
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLALayer
+
+    worker = hybrid_decode_worker
+    _initialize_beam_cache(worker)
+    storage = worker._gr_onela_workspace
+    _, paths, history = storage.view(1, 4, 3)
+    layer = worker.compilation_config.static_forward_context["model.layers.0.linear_attn"]
+    conv, state = layer.kv_cache
+    conv.zero_()
+    state.zero_()
+    channels = history[0].raw.size(-1)
+    _, heads, dim, _ = state.shape
+    layer.conv1d = SimpleNamespace(weight=conv.new_zeros(channels, 1, 4), bias=None)
+    layer.A_log = state.new_zeros(heads)
+    layer.dt_bias = conv.new_zeros(heads)
+    proxy = OneLALayer(layer, storage.prompt_slots[:1].fill_(1), history[0])
+    active = torch.ones(1, 4, dtype=torch.bool, device=worker.device)
+    raw, gate, out = (
+        conv.new_zeros(4, channels),
+        conv.new_zeros(4, heads),
+        conv.new_empty(4, heads, dim),
+    )
+    proxy.pending = (active, paths[:, :, :0])
+    proxy._forward_core(raw, gate, gate, out)
+    assert torch.equal(out, torch.zeros_like(out))
+
+    # Weights can be substituted between forwards even when the bound pools
+    # and slot table stay the same. Reject malformed inputs before use.
+    proxy.pending = (active, paths.zero_())
+    with (
+        patch.object(layer.conv1d, "weight", layer.conv1d.weight.float()),
+        pytest.raises(ValueError, match="convolution dtype"),
+    ):
+        proxy._forward_core(raw, gate, gate, out)
+    with pytest.raises(ValueError, match="convolution shapes"):
+        proxy._forward_core(raw[:, :-1], gate, gate, out)
+    with pytest.raises(ValueError, match="GDN strides"):
+        proxy._forward_core(raw, gate.T.contiguous().T, gate, out)
+    with pytest.raises(ValueError, match="GDN shape"):
+        proxy._forward_core(raw, gate, gate, out[:, :, :-1])
+    with (
+        patch.object(layer, "dt_bias", layer.dt_bias.cpu()),
+        pytest.raises(ValueError, match="CUDA device"),
+    ):
+        proxy._forward_core(raw, gate, gate, out)
 
 
 @pytest.mark.l2

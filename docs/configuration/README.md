@@ -176,15 +176,24 @@ caches and workspaces. The model configuration determines the order and
 number of full-attention and Gated DeltaNet (GDN) layers. vLLM runs the
 native decoder, including expert routing for MoE models.
 
-Each request supplies one text prompt. Set `max_decode_steps` to the
-maximum output length, from 1 to 8 tokens. The first token comes from
-Prefill. A request with `max_tokens=1` ends there. Longer requests use
+Submit a fixed, ordered list of text prompts in one Beam call. Set
+`gr.beam_batch_sizes` to the exact prompt counts the engine should accept.
+The default is `[1, 2, 4]`. Prompts can have different lengths. The whole
+batch must fit the scheduler's sequence, token and KV budgets. At model
+load, the largest configured count within the scheduler's active sequence
+limit determines the workspace capacity. For example, a limit of 3 with
+`[1, 2, 4]` reserves space for 2 prompts. If no configured count fits,
+model loading fails.
+
+For unconstrained search, set `max_decode_steps` to the maximum output
+length, from 1 to 8 tokens. The first token comes from Prefill. A request
+with `max_tokens=1` ends there. Longer requests use
 [OneLA Decode](../design/feature/async_scheduling.md#hybrid-beam-prefill-and-decode)
 with a fixed Beam width and a four-tap GDN convolution.
 Keep the hybrid cache manager enabled and disable prefix caching explicitly.
 Use the CUDA default `gr.worker_decision=True` so that the Worker prepares
 the Top-K workspace during model loading.
-The complete prompt must fit in one scheduling iteration. Leave
+Prefill runs the entire batch in one scheduling iteration. Leave
 `dynamic_beam_widths` and `per_parent_beam_widths` unset, even for a one-entry
 schedule. To return fewer results without changing the search width, set
 `result_width`. The engine selects this mode at startup. There is no extra
@@ -207,14 +216,14 @@ with GRLLM(
     enable_chunked_prefill=False,
     disable_hybrid_kv_cache_manager=False,
     attention_config={"backend": "CUSTOM"},
-    max_num_seqs=1,
+    max_num_seqs=4,
     max_num_batched_tokens=512,
     max_model_len=512,
     kv_cache_memory_bytes=1024**3,
     gr=dict(
         beam_width=[width],
         candidate_width=[width],
-        beam_batch_sizes=[1],
+        beam_batch_sizes=[1, 2, 4],
         max_decode_steps=3,
         constraint_mode="none",
         prefix_policy="off",
@@ -227,18 +236,18 @@ with GRLLM(
     params = BeamSearchParams(
         beam_width=width, max_tokens=3, temperature=1.0, ignore_eos=True
     )
-    (result,) = llm.beam_search(
-        [{"prompt_token_ids": [4, 5]}], params, output_mode="full"
-    )
-    print([(s.tokens[-params.max_tokens :], s.cum_logprob) for s in result.sequences])
+    prompts = [{"prompt_token_ids": [4, 5]}, {"prompt_token_ids": [9, 8, 7]}]
+    for result in llm.beam_search(prompts, params, output_mode="full"):
+        print([(s.tokens[-params.max_tokens :], s.cum_logprob) for s in result.sequences])
 ```
 
 For a [three-level SID table](#constraint-table), set `constraint_mode="table"`,
 configure `constraint_table` with the tokenizer and artifact digests, and use
 `beam_width=[width] * 3`, `candidate_width=[width] * 3` and `max_decode_steps=3`.
-Each request must generate three tokens. Only legal children can be selected.
-Scores normalize over the full projected vocabulary window, including tokens
-outside the legal set.
+The same `beam_batch_sizes` apply. Each prompt generates three tokens.
+The selector ranks legal children separately for each prompt and normalizes
+scores over the full projected vocabulary window, including tokens outside
+the legal set.
 
 Pass `hf_overrides={"head_dtype": "float32"}` to `GRLLM` to request FP32
 projection output with BF16 model weights. The CUDA selector consumes the
@@ -255,7 +264,9 @@ be tested independently. A separate native vLLM process supplies the
 full-vocabulary Prefill logits for comparison at Beam widths 1, 4 and 20.
 The [Decode integration test](../../tests/e2e/test_qwen35_hybrid_decode_gpu.py)
 follows the selected parents with independent native GDN states at width 20
-and compares the layer outputs bit for bit.
+and compares layer outputs bit for bit at batch sizes 1, 2 and 4.
+The [table test](../../tests/e2e/test_qwen35_hybrid_table_gpu.py) checks each
+prompt's ranked tokens and cumulative scores against an FP32 reference.
 
 ## ModelRunner selection
 
