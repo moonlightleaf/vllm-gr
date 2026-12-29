@@ -12,14 +12,20 @@ _forward_hidden = CudaStageHooksV2.forward_hidden
 
 
 def _refuse_capture(
-    self: Any, input_ids: Any, positions: Any, attention: Any, slot_mappings: Any, capture: bool
+    self: Any,
+    input_ids: Any,
+    positions: Any,
+    attention: Any,
+    slot_mappings: Any,
+    capture: bool,
+    **kwargs: Any,
 ) -> Any:
     if capture:
         self.worker._test_decode_capture_refusals = (
             getattr(self.worker, "_test_decode_capture_refusals", 0) + 1
         )
         raise RuntimeError("operation not supported when stream is capturing (ST injection)")
-    return _forward_hidden(self, input_ids, positions, attention, slot_mappings, capture)
+    return _forward_hidden(self, input_ids, positions, attention, slot_mappings, capture, **kwargs)
 
 
 CudaStageHooksV2.forward_hidden = _refuse_capture

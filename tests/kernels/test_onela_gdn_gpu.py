@@ -10,8 +10,12 @@ import torch
 # vLLM's FLA import queries device zero before pytest evaluates skipif.
 CUDA_AVAILABLE = torch.cuda.is_available()
 if CUDA_AVAILABLE:
-    from vllm_gr.ops.cuda.onela_conv import onela_conv1d
-    from vllm_gr.ops.cuda.onela_gdn import OneLAHistory, onela_gdn_decode
+    from vllm_gr.ops.cuda.onela_conv import _onela_conv1d_bound, onela_conv1d
+    from vllm_gr.ops.cuda.onela_gdn import (
+        OneLAHistory,
+        _onela_gdn_decode_bound,
+        onela_gdn_decode,
+    )
 
 pytestmark = [
     pytest.mark.l2,
@@ -338,6 +342,92 @@ def test_graph_replay(hk: int, hv: int) -> None:
         assert torch.equal(out, expected)
         for actual, wanted in zip(records, reference, strict=True):
             assert torch.equal(actual, wanted)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "width,k,v", [(32, 128, 128), (33, 128, 128), (5, 80, 65)]
+)
+def test_graph_replay_device_progress(width: int, k: int, v: int) -> None:
+    """Reuse one graph across long and short sessions without clearing stale history."""
+    torch.manual_seed(197)
+    # Exercise both sides of the 64-row tile threshold and partial K/V tiles.
+    batch, capacity, hk, hv = 2, 6, 2, 4
+    rows, channels = batch * width, 2 * hk * k + hv * v
+    prompt_slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+    progress = prompt_slots.new_tensor([0, capacity])
+    paths = prompt_slots.new_full((batch, width, capacity), -1)
+    active = torch.ones(batch, width, device="cuda", dtype=torch.bool)
+    state = torch.randn(3, hv, v, k, device="cuda")
+    records = _history(capacity, batch, width, hk, hv, k, v)
+    reference = OneLAHistory(*(x.clone() for x in records))
+    raw = _rand(rows, channels)
+    conv = (raw, _rand(channels, 4), None, _rand(3, channels, 3))
+    inputs = (raw, _rand(rows, hv), _rand(rows, hv), _rand(hv).float(), _rand(hv))
+    out = raw.new_empty(rows, hv, v)
+    expected = torch.empty_like(out)
+
+    def decode() -> torch.Tensor:
+        mixed = _onela_conv1d_bound(
+            *conv, records.raw, paths, active, prompt_slots=prompt_slots, progress=progress
+        )
+        _onela_gdn_decode_bound(
+            state,
+            mixed,
+            *inputs,
+            records,
+            paths,
+            active,
+            out,
+            prompt_slots=prompt_slots,
+            progress=progress,
+        )
+        return mixed
+
+    decode()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mixed = decode()
+    for actual, initial in zip(records, reference, strict=True):
+        actual.copy_(initial)
+
+    requests = torch.arange(batch, device="cuda")[:, None]
+    active[0, -1] = False
+    for slots in (capacity, 2, 0, 4):
+        prompt_slots.copy_(prompt_slots.flip(0))
+        matrices = state[prompt_slots, None]
+        progress[1] = slots
+        history = OneLAHistory(*(x[:slots] for x in reference))
+        for step in range(slots + 1):
+            progress[0] = step
+            active[:, -1].logical_not_()
+            if step:
+                # The last beam can be masked, so only select from the other beams.
+                parents = torch.randint(width - 1, (batch, width), device="cuda")
+                paths.copy_(paths[requests, parents])
+                paths[:, :, step - 1].copy_(parents)
+            else:
+                parents = torch.zeros_like(active, dtype=torch.long)
+            raw.normal_()
+            prefix = paths[:, :, :step]
+            wanted = onela_conv1d(
+                *conv, history.raw[:step], prefix, active, prompt_slots=prompt_slots
+            )
+            onela_gdn_decode(
+                state, wanted, *inputs, history, prefix, active, expected, prompt_slots=prompt_slots
+            )
+            graph.replay()
+            for got, ref in zip(
+                (mixed, out, *records), (wanted, expected, *reference), strict=True
+            ):
+                assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8)), (step, slots)
+
+            # Follow immediate parents in native private states, independent of the OneLA log.
+            prior = matrices[requests, parents].flatten(0, 1)
+            indices = torch.arange(1, rows + 1, device="cuda", dtype=torch.int32)
+            indices[~active.flatten()] = 0
+            native_out, native = _native_decode(prior, wanted, *inputs[1:], indices)
+            assert torch.equal(out.view(torch.int16), native_out.view(torch.int16)), (step, slots)
+            matrices = native.unflatten(0, (batch, width))
 
 
 def test_reject_invalid_metadata() -> None:

@@ -1628,19 +1628,22 @@ def test_hybrid_decode_checks_live_inputs_after_binding(hybrid_decode_worker):
     layer.conv1d = SimpleNamespace(weight=conv.new_zeros(channels, 1, 4), bias=None)
     layer.A_log = state.new_zeros(heads)
     layer.dt_bias = conv.new_zeros(heads)
-    proxy = OneLALayer(layer, storage.prompt_slots[:1].fill_(1), history[0])
+    storage.progress.zero_()
+    storage.progress[1] = 1
+    proxy = OneLALayer(layer, storage.prompt_slots[:1].fill_(1), history[0], storage.progress)
     active = torch.ones(1, 4, dtype=torch.bool, device=worker.device)
     raw, gate, out = (
         conv.new_zeros(4, channels),
         conv.new_zeros(4, heads),
         conv.new_empty(4, heads, dim),
     )
-    proxy.pending = (active, paths[:, :, :0])
+    proxy.pending = (active, paths)
     proxy._forward_core(raw, gate, gate, out)
     assert torch.equal(out, torch.zeros_like(out))
 
     # Weights can be substituted between forwards even when the bound pools
     # and slot table stay the same. Reject malformed inputs before use.
+    storage.progress[0] = 1
     proxy.pending = (active, paths.zero_())
     with (
         patch.object(layer.conv1d, "weight", layer.conv1d.weight.float()),

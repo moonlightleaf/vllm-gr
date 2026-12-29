@@ -69,8 +69,19 @@ def _cuda_hybrid_execution_mode(
     if gr.beam_worker_decision is not True:
         raise ValueError("CUDA hybrid Beam requires worker_decision=True")
     model_config = vllm_config.model_config
-    if not model_config.enforce_eager or str(model_config.dtype) != "torch.bfloat16":
-        raise ValueError("CUDA hybrid Beam requires enforce_eager=True and BF16")
+    if str(model_config.dtype) != "torch.bfloat16":
+        raise ValueError("CUDA hybrid Beam requires BF16")
+    # V2 decides whether to capture Beam Decode. Hybrid Prefill and
+    # the per-forward GDN bindings still require native eager execution.
+    if not model_config.enforce_eager:
+        from vllm.config import CompilationMode, CUDAGraphMode
+
+        compilation = vllm_config.compilation_config
+        if (
+            compilation.mode != CompilationMode.NONE
+            or compilation.cudagraph_mode != CUDAGraphMode.NONE
+        ):
+            raise ValueError("Hybrid Beam requires native compilation and graphs disabled")
     cache_config = vllm_config.cache_config
     if any(
         getattr(cache_config, name, "auto") not in ("auto", "bfloat16")
@@ -81,12 +92,8 @@ def _cuda_hybrid_execution_mode(
         cache_config, "use_replayssm", False
     ):
         raise ValueError("CUDA hybrid Beam requires FP32 SSM state without ReplaySSM")
-    if (
-        gr.beam_graph_enabled
-        or gr.deployment.prefill_graph_enabled
-        or gr.deployment.dense_prefill != "off"
-    ):
-        raise ValueError("CUDA hybrid Beam does not support graphs or dense prefill")
+    if gr.deployment.prefill_graph_enabled or gr.deployment.dense_prefill != "off":
+        raise ValueError("CUDA hybrid Beam does not support Prefill graphs or dense prefill")
     if gr.beam_max_decode_steps == 1:
         return "prefill_only"
     if any(

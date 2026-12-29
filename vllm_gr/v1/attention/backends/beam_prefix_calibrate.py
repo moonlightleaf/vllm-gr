@@ -243,7 +243,7 @@ def _initialize_prefix_calibration(worker: Any) -> PrefixCalibration | None:
     host = getattr(worker, "vllm_config", None)
     if host is not None:
         host._gr_prefix_calibrations = calibrations
-    if not settings.prefix_calibration:
+    if not settings.prefix_calibration or settings.prefix_policy == "off":
         return None
     try:
         import torch

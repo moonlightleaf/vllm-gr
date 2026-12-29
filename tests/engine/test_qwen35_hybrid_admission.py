@@ -192,7 +192,6 @@ def test_cuda_hybrid_requires_worker_decision(monkeypatch: pytest.MonkeyPatch, m
         ("scheduler_config", "async_scheduling", False, "async_scheduling"),
         ("scheduler_config", "enable_chunked_prefill", True, "chunked_prefill"),
         ("scheduler_config", "disable_hybrid_kv_cache_manager", True, "hybrid KV"),
-        ("model_config", "enforce_eager", False, "enforce_eager"),
         ("model_config", "dtype", "torch.float16", "BF16"),
         ("model_config", "quantization", "fp8", "quantization"),
         ("cache_config", "cache_dtype", "fp8", "BF16"),
@@ -216,7 +215,6 @@ def test_reject_unsupported_runtime(
     [
         ("max_decode_steps", 9, "max_decode_steps"),
         ("sid_stage_vocab", True, "sid_stage_vocab"),
-        ("beam_graph_enabled", True, "graphs"),
         ("prefill_graph_enabled", True, "graphs"),
         ("dense_prefill", "fa2", "dense prefill"),
         ("prefix_policy", "auto", "prefix caching"),
@@ -459,3 +457,57 @@ def test_only_decode_requires_four_tap_gdn(monkeypatch: pytest.MonkeyPatch) -> N
     config.model_config.hf_text_config.linear_conv_kernel_dim = 3
     with pytest.raises(ValueError, match="hybrid Beam"):
         validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_hybrid_decode_graph_is_independent_of_native_graphs(
+    monkeypatch: pytest.MonkeyPatch, moe: bool
+) -> None:
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    config = _config(
+        monkeypatch,
+        moe=moe,
+        deployment={"max_decode_steps": 3, "beam_graph_enabled": True},
+    )
+    config.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+    )
+    config.model_config.enforce_eager = False
+    validate_gr_execution_config(config)
+    assert beam_limits(config).execution_mode == "hybrid_decode"
+    config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    with pytest.raises(ValueError, match="native"):
+        validate_gr_execution_config(config)
+    config.compilation_config.mode = CompilationMode.NONE
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    with pytest.raises(ValueError, match="native"):
+        validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("eager", "enabled", "steps", "expected"),
+    [
+        (True, True, 3, False),
+        (False, False, 3, False),
+        (False, True, 1, False),
+        (False, True, 3, True),
+    ],
+)
+def test_hybrid_uses_common_decode_capture_policy(
+    monkeypatch: pytest.MonkeyPatch, eager: bool, enabled: bool, steps: int, expected: bool
+) -> None:
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    from vllm_gr.v1.worker.gr_startup import _capture_enabled
+
+    config = _config(
+        monkeypatch, deployment={"max_decode_steps": steps, "beam_graph_enabled": enabled}
+    )
+    config.model_config.enforce_eager = eager
+    config.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+    )
+    validate_gr_execution_config(config)
+    worker = SimpleNamespace(vllm_config=config, model_config=config.model_config)
+    assert _capture_enabled(worker) is expected

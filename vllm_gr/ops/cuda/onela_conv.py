@@ -22,7 +22,8 @@ def _onela_conv_kernel(
     batch,
     width,
     capacity,
-    steps,
+    Progress,
+    depth,
     stride_raw,
     stride_weight_c,
     stride_weight_t,
@@ -34,7 +35,6 @@ def _onela_conv_kernel(
     stride_path_t,
     stride_active_b,
     CHANNELS: tl.constexpr,
-    HISTORY: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # Promote before multiplying by strides, including for large storage views.
@@ -48,11 +48,13 @@ def _onela_conv_kernel(
         tl.store(dst, 0.0, mask=mask)
         return
 
-    if HISTORY < 3:
-        slot = tl.load(PromptSlots + request).to(tl.int64)
-        if (slot <= 0) | (slot >= num_slots):
-            tl.store(dst, float("nan"), mask=mask)
-            return
+    # The standalone API passes the live path depth. Beam forward reuses
+    # fixed-capacity views and reads the current depth from device storage.
+    steps = depth if Progress is None else tl.load(Progress)
+    slot = tl.load(PromptSlots + request).to(tl.int64)
+    if (steps < 0) | (steps > depth) | ((steps < 3) & ((slot <= 0) | (slot >= num_slots))):
+        tl.store(dst, float("nan"), mask=mask)
+        return
     if Bias is None:
         acc = tl.zeros((BLOCK,), dtype=tl.float32)
     else:
@@ -64,11 +66,11 @@ def _onela_conv_kernel(
     # Only the last three ancestors can contribute. Earlier Decode frames
     # retain their physical capacity even when selection changes the width.
     for tap in tl.static_range(3):
-        if tap < 3 - HISTORY:
+        step = tl.cast(steps, tl.int64) + tap - 3
+        if step < 0:
             src = Tail + slot * stride_tail_b + c * stride_tail_c
-            src += (HISTORY + tap) * tl.cast(stride_tail_t, tl.int64)
+            src += (step + 3) * stride_tail_t
         else:
-            step = tl.cast(steps, tl.int64) + tap - 3
             parent = tl.load(path + step * stride_path_t)
             if (parent < 0) | (parent >= capacity):
                 tl.store(dst, float("nan"), mask=mask)
@@ -160,6 +162,7 @@ def _onela_conv1d_bound(
     active: torch.Tensor,
     *,
     prompt_slots: torch.Tensor,
+    progress: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Check live inputs and launch with validated storage on the current device."""
     device = tail.device
@@ -203,6 +206,7 @@ def _onela_conv1d_bound(
         batch,
         width,
         capacity,
+        progress,
         steps,
         raw.stride(0),
         *weight.stride(),
@@ -210,7 +214,6 @@ def _onela_conv1d_bound(
         *ancestors.stride(),
         active.stride(0),
         CHANNELS=channels,
-        HISTORY=min(steps, 3),
         BLOCK=block,
     )
     return out

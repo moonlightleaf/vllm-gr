@@ -32,10 +32,10 @@ def test_compact_workspace_prefix(batch: int, tokens: int) -> None:
     assert storage.history.keys() == {1}
     assert storage.history[1].delta.shape == (6, 4, 3, 4, 16)
     view = storage.view(batch, 3, tokens)
-    storage.view(1, 3, 2)
+    assert storage.view(batch, 3, 2) is view
     assert storage.view(batch, 3, tokens) is view
     written, paths, records = view
-    slots = tokens - 2
+    slots = storage.max_tokens - 2
     assert written.shape == (slots * batch, 3)
     assert paths.shape == (batch, 3, slots)
     for field in records[1]:
@@ -66,6 +66,10 @@ def test_workspace_rejects_overcommit_and_incompatible_binding() -> None:
         storage.validate(_SPEC, max_batch=4, width=3, max_tokens=8, device=_CPU)
 
     validate()
+    storage.progress.resize_(1)
+    with pytest.raises(ValueError, match="workspace tensor"):
+        validate()
+    storage.progress.resize_(2)
     history = storage.history[1]
     for key in (
         history.key.half(),
@@ -98,7 +102,7 @@ def test_decode_uses_the_convolution_weight_bound_during_forward(
         dt_bias=torch.empty(4),
     )
     slots = storage.prompt_slots.fill_(1)
-    proxy = onela_backend.OneLALayer(layer, slots, storage.history[1])
+    proxy = onela_backend.OneLALayer(layer, slots, storage.history[1], storage.progress)
     # The offloader may substitute device weights only inside forward().
     layer.conv1d.weight = torch.zeros_like(layer.conv1d.weight)
     monkeypatch.setattr(torch.accelerator, "device_index", nullcontext)
@@ -106,12 +110,13 @@ def test_decode_uses_the_convolution_weight_bound_during_forward(
     monkeypatch.setattr(onela_backend, "_onela_conv1d_bound", conv)
     gdn = Mock()
     monkeypatch.setattr(onela_backend, "_onela_gdn_decode_bound", gdn)
-    proxy.pending = (torch.ones(1, 3, dtype=torch.bool), storage.paths.view(1, 3, 1)[:, :, :0])
+    proxy.pending = (torch.ones(1, 3, dtype=torch.bool), storage.paths.view(1, 3, 1))
     x = torch.empty(3, 96)
     proxy._forward_core(x, x, x, x)
     assert conv.call_args.kwargs["prompt_slots"] is gdn.call_args.kwargs["prompt_slots"] is slots
     assert conv.call_args.args[1].data_ptr() == layer.conv1d.weight.data_ptr()
     assert conv.call_args.args[4] is proxy.records.raw
+    assert conv.call_args.kwargs["progress"] is gdn.call_args.kwargs["progress"] is storage.progress
     with pytest.raises(RuntimeError, match="no pending"):
         proxy._forward_core(x, x, x, x)
 
@@ -174,7 +179,8 @@ def test_prefill_binds_each_gdn_group_in_logical_batch_order(
     table = upload.call_args.kwargs["out"]
     assert table.shape == (2, size) and table.is_contiguous()
     assert table.data_ptr() == storage.prompt_slots.data_ptr()
-    assert batch.paths.shape == (size, 3, 1)
+    assert batch.paths.shape == (size, 3, storage.max_tokens - 2)
+    assert "layers" not in vars(batch)
     first, second = batch.layers["1"].prompt_slots, batch.layers["2"].prompt_slots
     assert first.tolist() == [2, 9, 6][:size]
     assert second.tolist() == [5, 1, 3][:size]

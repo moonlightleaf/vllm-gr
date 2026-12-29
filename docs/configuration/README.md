@@ -170,7 +170,7 @@ inherit vLLM defaults unless they explicitly set this option.
 
 ## Qwen3.5 text Beam Search on CUDA
 
-Qwen3.5 dense and MoE text decoders share the same eager CUDA ModelRunner V2
+Qwen3.5 dense and MoE text decoders share the same CUDA ModelRunner V2
 path. Choose a checkpoint that fits on one device with its BF16 weights,
 caches and workspaces. The model configuration determines the order and
 number of full-attention and Gated DeltaNet (GDN) layers. vLLM runs the
@@ -241,6 +241,29 @@ with GRLLM(
         print([(s.tokens[-params.max_tokens :], s.cum_logprob) for s in result.sequences])
 ```
 
+Qwen3.5 uses the same [Beam graph settings](#beam-graph-execution) as OneRec.
+To replay the fixed-width [Decode forward](../design/feature/async_scheduling.md#hybrid-decode-cuda-graphs),
+change the following settings in the example.
+
+| Setting | Eager | Decode graph |
+| --- | --- | --- |
+| `enforce_eager` | `True` | `False` |
+| `gr.beam_graph_enabled` | `False` | `True` |
+| `gr.max_decode_steps` (unconstrained) | 1 to 8 | 2 to 8 |
+
+When `enforce_eager=False`, also pass `compilation_config={"mode": 0, "cudagraph_mode": "NONE"}`
+to `GRLLM` to disable native vLLM compilation and graphs. GR captures its own
+Decode graphs at startup for the admitted prompt counts in `gr.beam_batch_sizes`.
+As with OneRec, `enforce_eager=True` takes precedence over the Beam graph
+switch, and a one-token deployment skips Decode capture.
+If vLLM logs that it skipped native capture, check
+`llm.llm_engine.collective_rpc("get_gr_worker_readiness")[0]["graph"]`
+for the GR worker's captured shapes and per-batch fallback reasons.
+
+Both modes use eager Prefill, so keep `gr.prefill_graph_enabled=False` and
+`gr.dense_prefill="off"`. A request with `max_tokens=1` ends after Prefill
+even when the engine has captured Decode graphs.
+
 For a [three-level SID table](#constraint-table), set `constraint_mode="table"`,
 configure `constraint_table` with the tokenizer and artifact digests, and use
 `beam_width=[width] * 3`, `candidate_width=[width] * 3` and `max_decode_steps=3`.
@@ -256,7 +279,7 @@ FP32 logits directly. This can change rankings near a tie.
 Use `language_model_only=True` for the multimodal wrappers and leave
 `enable_mm_embeds=False`. Precomputed embeddings keep the multimodal input
 path active even when the vision encoder is disabled. Multimodal input,
-multi-rank execution, quantization, User KV and graph replay are unsupported.
+multi-rank execution, quantization and User KV are unsupported.
 The [CUDA integration test](../../tests/e2e/test_qwen35_hybrid_prefill_gpu.py)
 reads local checkpoint paths from `VLLM_GR_QWEN35_MODEL` for Qwen3.5-0.8B
 and `VLLM_GR_QWEN35_MOE_MODEL` for Qwen3.5-35B-A3B. Each checkpoint can
@@ -265,8 +288,13 @@ full-vocabulary Prefill logits for comparison at Beam widths 1, 4 and 20.
 The [Decode integration test](../../tests/e2e/test_qwen35_hybrid_decode_gpu.py)
 follows the selected parents with independent native GDN states at width 20
 and compares layer outputs bit for bit at batch sizes 1, 2 and 4.
-The [table test](../../tests/e2e/test_qwen35_hybrid_table_gpu.py) checks each
-prompt's ranked tokens and cumulative scores against an FP32 reference.
+The [graph test](../../tests/e2e/test_qwen35_hybrid_graph_gpu.py) compares
+Decode logits bit for bit with eager execution across batch sizes and output
+lengths. It also checks that a two-token deployment can fall back to eager
+Decode for one batch size while replaying the others.
+The [table test](../../tests/e2e/test_qwen35_hybrid_table_gpu.py)
+checks each prompt's ranked tokens and cumulative scores against an FP32
+reference in both modes.
 
 ## ModelRunner selection
 
@@ -340,8 +368,10 @@ and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
 ### Beam graph execution
 
 Set `enforce-eager: true` (`enforce_eager=True` in Python) for a graph-free
-reference on any backend. This takes precedence over both GR graph switches,
-even when they retain their default value of `true`.
+reference. This generally takes precedence over both GR graph switches.
+[Qwen3.5 on CUDA](#qwen35-text-beam-search-on-cuda) always requires
+`gr.prefill_graph_enabled=False` and `gr.dense_prefill="off"`. The Beam
+Decode switch can remain enabled when enforcing eager execution.
 
 With `enforce-eager: false`, the switches independently allow GR Prefill
 and FULL Beam Decode graphs. Replay requires a supported shape and a

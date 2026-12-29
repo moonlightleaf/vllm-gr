@@ -699,6 +699,21 @@ class GPUBeamStageRunner:
         )
         return execution
 
+    def bind_prompt(self, m: GRStageMetadata, scheduler_output: Any | None) -> None:
+        """Bind prompt state for Decode. Startup has no native request."""
+        if (
+            m.beam_params.max_tokens == 1
+            or getattr(self.worker, "_gr_beam_kv_cache_mapping", None) is None
+        ):
+            return
+        from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
+
+        if scheduler_output is None:
+            active = self.execution_mask.view(len(m.request_ids), m.beam_params.beam_width)
+            self.onela = OneLABatch.for_capture(self.worker, active)
+        else:
+            self.onela = OneLABatch.from_prefill(self.worker, scheduler_output, m)
+
     def prepare_cpu(self, m: GRStageMetadata, slot: int) -> PreparedGRInputs:
         worker = self.worker
         if getattr(worker, "_gr_beam_kv_cache_mapping", None) is not None and (
@@ -905,18 +920,18 @@ class GPUBeamStageRunner:
         return logits
 
     def _forward_hidden(self, capture: bool) -> torch.Tensor:
-        if self.onela is not None:
-            return self.hooks.forward_hidden(
-                self.input_ids,
-                self.onela.decode_positions(self.positions),
-                self.attention,
-                self.slot_mappings,
-                capture,
-                layer_overrides=self.onela.layers,
-            )
-        return self.hooks.forward_hidden(
-            self.input_ids, self.positions, self.attention, self.slot_mappings, capture
+        onela = self.onela
+        hidden = self.hooks.forward_hidden(
+            self.input_ids,
+            self.positions if onela is None else onela.decode_positions(self.positions),
+            self.attention,
+            self.slot_mappings,
+            capture,
+            layer_overrides=None if onela is None else onela.bind_layers(),
         )
+        if onela is not None:
+            onela.check_forward()
+        return hidden
 
     def execute(
         self, scheduler_output: Any, original: Callable[..., Any], *args: Any, **kwargs: Any
@@ -941,13 +956,7 @@ class GPUBeamStageRunner:
                 self.temperatures.fill_(m.beam_params.temperature)
                 self.prefixes.fill_(-1)
                 self.hidden = None
-                if (
-                    getattr(worker, "_gr_beam_kv_cache_mapping", None) is not None
-                    and m.beam_params.max_tokens > 1
-                ):
-                    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
-
-                    self.onela = OneLABatch.from_prefill(worker, scheduler_output, m)
+                self.bind_prompt(m, scheduler_output)
                 self.logits = self.hooks.prefill_logits(original, scheduler_output, *args, **kwargs)
             else:
                 # Pure CPU work can run before the native Prefill staging fence.
@@ -1397,15 +1406,19 @@ def get_stage_runner(
             raise ValueError("Hybrid Beam requires initialized KV cache bindings")
         validate_gr_batch_size(cfg, len(m.request_ids))
         if (
-            for_startup_capture
-            or not worker.model_config.enforce_eager
-            or (unconstrained and backend is not None)
-            or (not unconstrained and m.beam_params.max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS)
+            (unconstrained and backend is not None)
+            # Startup binds just one Decode forward, independent of the
+            # request's selection schedule. Real table requests use all levels.
+            or (
+                not for_startup_capture
+                and not unconstrained
+                and m.beam_params.max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            )
             or m.kind is not GRStageKind.PREFILL
             or m.beam_params.dynamic_beam_widths is not None
             or m.beam_params.per_parent_beam_widths is not None
         ):
-            raise ValueError("Hybrid GR requires fixed-width eager execution")
+            raise ValueError("Hybrid GR requires fixed-width execution")
     else:
         groups = worker.kv_cache_config.kv_cache_groups
         if len(groups) != 1:

@@ -24,7 +24,7 @@ def _onela_gdn_kernel(
     State,
     PromptSlots,
     num_slots,
-    stride_state,
+    stride_state: tl.constexpr,
     Mixed,
     Raw,
     A,
@@ -39,9 +39,12 @@ def _onela_gdn_kernel(
     Active,
     Out,
     batch,
-    width,
-    capacity,
-    STEPS: tl.constexpr,
+    # Fixed Beam geometry lets the compiler fold row-to-parent addressing.
+    width: tl.constexpr,
+    capacity: tl.constexpr,
+    Progress,
+    depth,
+    slots,
     stride_mixed: tl.constexpr,
     stride_raw,
     stride_a,
@@ -50,7 +53,6 @@ def _onela_gdn_kernel(
     stride_path_w,
     stride_path_t,
     stride_active,
-    WRITE: tl.constexpr,
     HK: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -78,46 +80,26 @@ def _onela_gdn_kernel(
         tl.store(dst, 0.0, lane)
         return
 
-    # Neighboring programs process siblings at the same head and value tile.
-    # Only BV rows of the prompt matrix are live in a warp. Replaying the
-    # rank-one updates here keeps the packed Decode rounding before each dot.
+    # The last Decode reads the committed prefix without appending. The
+    # request may finish before this graph's physical history capacity.
+    steps = depth if Progress is None else tl.load(Progress)
+    limit = slots if Progress is None else tl.load(Progress + 1)
+    if (steps < 0) | (steps > depth) | (steps > limit) | (limit > slots):
+        tl.store(dst, float("nan"), lane)
+        return
     slot = tl.load(PromptSlots + request).to(tl.int64)
     if (slot <= 0) | (slot >= num_slots):
         tl.store(dst, float("nan"), lane)
         return
-    base = State + slot * stride_state + hv * V * K
-    state = tl.load(
-        base + value[:, None] * K + col[None, :],
-        lane[:, None] & (col[None, :] < K),
-        other=0.0,
-    )
-    if Paths is not None:
-        path = Paths + request * stride_path_b + beam * stride_path_w
-        valid = tl.full((), True, tl.int1)
-        # Unroll the short recommendation histories without expanding long loops.
-        for t in tl.range(STEPS, loop_unroll_factor=STEPS if STEPS <= 6 else 1, num_stages=1):
-            step = tl.cast(t, tl.int64)
-            ancestor = tl.load(path + step * stride_path_t)
-            valid = valid & (ancestor >= 0) & (ancestor < capacity)
-            ancestor = tl.where(valid, ancestor, 0)
-            node = (step * batch + request) * capacity + ancestor
-            src = node * HV + hv
-            decay = tl.load(Decays + src, valid, other=0.0)
-            k_old = tl.load(Keys + (node * HK + hk) * K + col, valid & (col < K), other=0.0)
-            d_old = tl.load(Deltas + src * V + value, valid & lane, other=0.0)
-            state = tl.fma(d_old[:, None], k_old[None, :], state * decay)
 
-        if not valid:
-            tl.store(dst, float("nan"), lane)
-            return
-
+    # Normalize Q/K before loading the state tile. These reductions are
+    # independent of ancestry. Keep gate arithmetic next to the projection
+    # to preserve the packed FP32 operation order on the terminal step.
     q_col = hk * K + col
     k_col = HK * K + q_col
     v_col = 2 * HK * K + hv * V + value
     x = Mixed + row * stride_mixed
-    # Normalize each [1, K] row independently. Keeping the reduction
-    # separate from the FP32 log stores preserves the packed kernel's
-    # reduction layout even when the row stride is not vector aligned.
+    # Separate [1, K] reductions also cover non-aligned row strides.
     mask_k = col[None, :] < K
     q = tl.load(x + q_col[None, :], mask_k, other=0.0).to(tl.float32)
     k = tl.load(x + k_col[None, :], mask_k, other=0.0).to(tl.float32)
@@ -125,6 +107,37 @@ def _onela_gdn_kernel(
     k = k / tl.sqrt(tl.sum(k * k, 1) + 1e-6)[:, None]
     q = tl.reshape(q, (BK,))
     k = tl.reshape(k, (BK,))
+
+    # Neighboring programs process siblings at the same head and value tile.
+    # Only BV rows of the prompt matrix are live in a warp. Replaying the
+    # rank-one updates here keeps the packed Decode rounding before each dot.
+    base = State + slot * stride_state + hv * V * K
+    state = tl.load(
+        base + value[:, None] * K + col[None, :],
+        lane[:, None] & (col[None, :] < K),
+        other=0.0,
+    )
+
+    # A zero-trip loop preserves the packed reduction layout at step zero.
+    # Branching around it changes Triton's FP32 reduction order.
+    path = Paths + request * stride_path_b + beam * stride_path_w
+    valid = tl.full((), True, tl.int1)
+    for t in tl.range(steps, num_stages=1):
+        step = tl.cast(t, tl.int64)
+        ancestor = tl.load(path + step * stride_path_t)
+        valid = valid & (ancestor >= 0) & (ancestor < capacity)
+        ancestor = tl.where(valid, ancestor, 0)
+        node = (step * batch + request) * capacity + ancestor
+        src = node * HV + hv
+        decay = tl.load(Decays + src, valid, other=0.0)
+        k_old = tl.load(Keys + (node * HK + hk) * K + col, valid & (col < K), other=0.0)
+        d_old = tl.load(Deltas + src * V + value, valid & lane, other=0.0)
+        state = tl.fma(d_old[:, None], k_old[None, :], state * decay)
+
+    if not valid:
+        tl.store(dst, float("nan"), lane)
+        return
+
     a = tl.load(A + row * stride_a + hv).to(tl.float32)
     b = tl.load(B + row * stride_b + hv).to(tl.float32)
     z = a + tl.load(Bias + hv).to(tl.float32)
@@ -139,8 +152,8 @@ def _onela_gdn_kernel(
     y = tl.sum(mixed_state * q[None, :], 1)
     tl.store(dst, y.to(tl.bfloat16), lane)
 
-    if WRITE:
-        target = (tl.cast(STEPS, tl.int64) * batch + request) * capacity + beam
+    if steps < limit:
+        target = (tl.cast(steps, tl.int64) * batch + request) * capacity + beam
         slot = target * HV + hv
         tl.store(Deltas + slot * V + value, delta, lane)
         if tile == 0:
@@ -270,6 +283,7 @@ def _onela_gdn_decode_bound(
     out: torch.Tensor,
     *,
     prompt_slots: torch.Tensor,
+    progress: torch.Tensor | None = None,
 ) -> None:
     """Check live inputs and launch with validated storage on the current device."""
     batch, width, steps = ancestors.shape
@@ -318,20 +332,21 @@ def _onela_gdn_decode_bound(
         log_rate,
         dt_bias,
         *records,
-        ancestors if steps else None,
+        ancestors,
         active,
         out,
         batch,
         width,
         capacity,
+        progress,
         steps,
+        slots,
         mixed.stride(0),
         raw.stride(0),
         a.stride(0),
         b.stride(0),
         *ancestors.stride(),
         active.stride(0),
-        WRITE=steps < slots,
         HK=hk,
         HV=hv,
         K=k,

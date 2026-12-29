@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Worker-owned input storage, graph bindings and Decode startup for ModelRunner V2."""
 
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -284,6 +285,9 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
         super().__init__(worker, width)
         self.input_buffers: V2InputBuffers | None = None
         self.runtime: V2RuntimeState | None = None
+        # A retired graph must not keep the model's history allocation alive.
+        workspace = getattr(worker, "_gr_onela_workspace", None)
+        self._onela_ref = weakref.ref(workspace) if workspace is not None else None
 
     def _check_context(self) -> None:
         super()._check_context()
@@ -295,6 +299,11 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
             raise RuntimeError("Beam graph runtime generation changed after capture")
         if self.input_buffers is not runtime.inputs:
             raise RuntimeError("Beam graph input storage changed after capture")
+        workspace = getattr(self.worker, "_gr_onela_workspace", None)
+        if (workspace is None) != (self._onela_ref is None) or (
+            self._onela_ref is not None and self._onela_ref() is not workspace
+        ):
+            raise RuntimeError("Beam graph OneLA storage changed after capture")
         if self.worker.model is not self.original_model and self.worker.model is not self.wrapper:
             raise RuntimeError("Beam graph model changed after capture")
 

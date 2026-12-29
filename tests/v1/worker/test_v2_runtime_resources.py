@@ -238,21 +238,27 @@ def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() ->
     request.block_ids = ([2], [1])
     owner.onela = OneLABatch.from_prefill(worker, output, stage)
     old = owner.onela.layers["gdn"]
+    graph = worker._beam_decode_graph
     with pytest.raises(RuntimeError, match="drain"):
         initialize(worker)
+    assert worker._beam_decode_graph is graph
+    graph.clear.assert_not_called()
     assert old.prompt_slots.tolist() == [1, 2]
     assert old.state.data_ptr() == layer.kv_cache[1].data_ptr()
     owner.closed, owner.onela = True, None
     initialize(worker)
+    graph.clear.assert_called_once_with()
+    assert worker._beam_decode_graph is None
     assert not hasattr(worker, "_gr_gpu_stage_runner")
     assert worker._gr_onela_workspace is storage
     request.block_ids = ([2], [2])
-    current = OneLABatch(worker, [request], 4, 2).layers["gdn"]
+    current = OneLABatch(worker, 1, 4, 2, [request]).layers["gdn"]
     assert current.prompt_slots.data_ptr() == storage.prompt_slots.data_ptr()
     assert current.prompt_slots.tolist() == [2]
     assert current.state.data_ptr() == layer.kv_cache[1].data_ptr() != old.state.data_ptr()
     assert current.conv.data_ptr() == layer.kv_cache[0].data_ptr() != old.conv.data_ptr()
-    assert current.records.raw.size(0) == 0
+    assert current.records.raw.size(0) == storage.max_tokens - 2
+    assert current.progress is storage.progress
     other.block_ids = ([1], [1])
     rebound = OneLABatch.from_prefill(worker, output, stage)
     assert rebound.step == 0
@@ -321,7 +327,7 @@ def test_shutdown_invalidates_before_native_call_even_on_failure(native_fails: b
     graph.clear.assert_called_once()
 
 
-@pytest.mark.parametrize("replacement", ["generation", "inputs", "model"])  # type: ignore[misc]
+@pytest.mark.parametrize("replacement", ["generation", "inputs", "model", "onela"])  # type: ignore[misc]
 def test_new_shape_capture_cannot_rebind_a_stale_generation(
     monkeypatch: pytest.MonkeyPatch, replacement: str
 ) -> None:
@@ -338,6 +344,7 @@ def test_new_shape_capture_cannot_rebind_a_stale_generation(
     graph.worker = worker
     graph.runtime = runtime
     graph.input_buffers = runtime.inputs
+    graph._onela_ref = None
     graph.original_model = worker.model
     graph.wrapper = SimpleNamespace(concrete_cudagraph_entries={})
     graph.descriptor = object()
@@ -345,6 +352,8 @@ def test_new_shape_capture_cannot_rebind_a_stale_generation(
         worker._gr_v2_runtime = V2RuntimeState(inputs=runtime.inputs)
     elif replacement == "inputs":
         runtime.inputs = None
+    elif replacement == "onela":
+        worker._gr_onela_workspace = object()
     else:
         worker.model = object()
     native_capture = Mock()

@@ -132,6 +132,7 @@ def _capture_batch(
                 output_device_state=GRDeviceStateRef(name, 1),
                 kv_blocks=((0,),) * batch_size,
             )
+            owner.bind_prompt(m, None)
             owner.prepared = owner.prepare_cpu(decode, 0)
             owner._bind_attention(decode)
             # Keep the startup fallback graph at model capacity. Measured

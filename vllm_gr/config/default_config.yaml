@@ -102,7 +102,8 @@ gr:
                                            # Ineligible FlashInfer calls use i64 selection.
   prefix_policy: "off"                      # auto: select shared-prefix segments using calibration and shape; off: disable.
   prefix_min_chain_us: 150.0                 # Minimum predicted unsplit prefix latency for segmentation, in microseconds.
-  prefix_calibration: true                 # Reuse calibration cache or measure and save on a miss; false: skip calibration.
+  prefix_calibration: true                 # With prefix_policy=auto, reuse cached calibration or measure and save on a miss.
+                                           # Setting this to false or prefix_policy to off skips calibration.
   prefix_calibration_path: null            # Custom YAML cache path. Default: $XDG_CACHE_HOME/vllm_gr/prefix_calibration.yaml,
                                            # or ~/.cache/vllm_gr/prefix_calibration.yaml if XDG_CACHE_HOME is unset.
 

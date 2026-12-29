@@ -139,7 +139,8 @@ describes the decoder layers independently of the device. The selected
 platform must opt in via `get_hybrid_beam_execution_mode`. A platform returning
 `None` rejects the model even when it shares a device type or a Worker with a
 supported platform. CUDA V2 admits [Qwen3.5 dense and MoE text decoders](../../configuration/README.md#qwen35-text-beam-search-on-cuda)
-by checking the layer capabilities required for eager single-rank execution.
+for single-rank eager execution and fixed-width
+[Decode graphs](../feature/async_scheduling.md#hybrid-decode-cuda-graphs).
 The Beam pools require uniform full-attention head counts and head size.
 The native GDN layers keep their own state dimensions. vLLM selects the
 dense MLP or sparse experts independently of the attention type.

@@ -481,7 +481,7 @@ native setting.
 | --- | --- |
 | `gr.prefix_policy` | Default `off` keeps native attention. `auto` selects calibrated segmentation for eligible paged FA2 shapes. Compare long-context workloads with `auto` and `off` at fixed cache state and Beam geometry. `auto` is rejected on ROCm. |
 | `gr.prefix_min_chain_us` | Default 150 microseconds. Requires the predicted unsplit prefix chain to reach this threshold before considering segmentation. Sweep around the predicted chain costs of production shapes and measure actual segments, attention latency and merge overhead. |
-| `gr.prefix_calibration` | Default true. Enables use or creation of compatible device/geometry calibration data. Setting false disables segmentation. Keep enabled for an `auto` experiment. |
+| `gr.prefix_calibration` | Default true. With `prefix_policy=auto`, load compatible calibration data or measure and cache it on a miss. With `prefix_policy=off`, startup skips calibration and all calibration cache access. Setting `prefix_calibration=false` disables calibration and segmentation. |
 | `gr.prefix_calibration_path` | Default null, using the standard user cache location. Selects the calibration YAML. Use compatible hardware, software and model geometry; do not reuse incompatible coefficients across devices. Check resolved calibration and actual dispatch. |
 
 The auto policy requires compatible calibration, sufficient predicted gain and

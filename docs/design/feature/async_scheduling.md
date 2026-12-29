@@ -151,16 +151,19 @@ two axes. No prompt state is copied or read back to the Host.
 the GDN core in the current Decode forward context. Projections, gating,
 normalization and the MLP stay in the model. Full attention uses the Beam
 prefix and suffix pools. At each step, the Worker resolves direct selection
-parents once into shared `[batch, width, step]` paths that exclude the
-Prefill root. Parent indices are local to a prompt. If a live branch
-points to an unwritten row, OneLA masks the branch and sets the error
+parents once into the first `step` entries of each path in a shared
+`[batch, width, max_decode_steps - 2]` buffer. Paths exclude the Prefill root.
+Parent indices are local to a prompt. If a live branch points to an
+unwritten row, OneLA masks the branch and sets the error
 code for that prompt on the device. The Beam API returns one failure
 for the entire batch if any prompt reports an error.
 
 The Worker validates the native pages and history at KV binding, the
 prompt slots at Prefill and the shared paths once per Decode step.
-Each layer still checks its live projections, weights and output. The
-convolution reads only the resolved prefix of the preallocated history.
+During eager execution and graph capture, each layer checks its live
+projections, weights and output. Replay runs the captured GPU operations
+without repeating those Python checks. Convolution reads only the resolved
+prefix of the preallocated history.
 
 For multi-token hybrid deployments, model loading reserves the OneLA
 workspace and one Beam attention context before KV memory profiling.
@@ -178,11 +181,33 @@ and normalized key records. Each field is contiguous in step, request,
 Beam and feature order. The capacity is `max_decode_steps - 2` records per
 Beam for multi-token deployments. The final Decode writes no record.
 At model load, OneLA builds compact views of the same buffers for each
-admitted prompt count and output length from 2 to `max_decode_steps`.
-The step stride follows the live prompt count. These views hold no
-request IDs, native cache bindings or execution progress. Only the current
-stage owner can use the workspace. Retirement drops the prompt bindings
-after the Worker and output consumers drain.
+admitted prompt count. The step stride follows the live prompt count.
+These views hold no request IDs, native cache bindings or execution
+progress. Only the current stage owner can use the workspace. Retirement
+drops the prompt bindings after the Worker and output consumers drain.
+
+### Hybrid Decode CUDA graphs
+
+With [Decode graphs enabled](../../configuration/README.md#qwen35-text-beam-search-on-cuda),
+the CUDA V2 runner uses the same Beam graph registry as OneRec. At startup
+it retains one forward graph per successfully captured batch size and fixed
+Beam width. Capture uses masked lanes and empty prompt bindings. Each batch
+that needs Decode fills the slot table before eager Prefill. The addresses stay fixed
+across batches, while the slot IDs follow the current prompt order.
+
+Parent resolution runs outside the graph. It writes the current step and
+the request's history limit (`max_tokens - 2`) to two device integers in
+the workspace. Convolution and GDN use the step to read live ancestors.
+GDN also checks the limit before appending a record. For example, a
+three-token request replays the same graph twice. The first Decode writes
+one record per active beam. The second reads that record and skips the
+write, even if the workspace has spare capacity. A two-token deployment
+needs no history records. The LM head, Beam selection and output processing
+remain outside the captured forward.
+
+The existing startup fallback policy applies per shape. Replay checks
+that the captured runtime, inputs and OneLA workspace are still bound.
+A missing graph after successful capture is an error.
 
 ## Configuration
 

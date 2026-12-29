@@ -79,6 +79,7 @@ def capture_runtime(monkeypatch: pytest.MonkeyPatch) -> CaptureRuntime:
         graph=None,
         closed=False,
         binding=object(),
+        bind_prompt=Mock(),
         prepare_cpu=Mock(),
         _bind_attention=Mock(),
         input_ids=Mock(),
@@ -249,6 +250,7 @@ def test_success_publishes_only_after_release_and_sync(
     assert decode.is_last_stage
     assert decode.input_device_state == startup.GRDeviceStateRef(decode.session_id, 0)
     assert decode.output_device_state == startup.GRDeviceStateRef(decode.session_id, 1)
+    owner.bind_prompt.assert_called_once_with(owner.previous, None)
     owner._bind_attention.assert_called_once_with(decode)
     assert not hasattr(worker, "requests")
     assert owner.graph is graph

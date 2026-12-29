@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
@@ -11,7 +12,6 @@ from vllm.config import CUDAGraphMode
 
 from vllm_gr.v1.worker.cuda import beam_decode_graph as shared
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
-    V2RuntimeState,
     get_v2_runtime,
 )
 
@@ -69,35 +69,45 @@ def test_context_replacement_fails_before_graph_launch() -> None:
         (False, None, None),
         (True, None, None),
         (False, "inputs", "input storage changed"),
+        (False, "_gr_onela_workspace", "OneLA storage changed"),
         (False, "_gr_v2_runtime", "runtime generation changed"),
         (False, "model", "model changed"),
     ],
 )
 def test_replay_checks_captured_storage_and_model_before_launch(
-    installed: bool, replacement: str | None, message: str | None
+    monkeypatch: pytest.MonkeyPatch, installed: bool, replacement: str | None, message: str | None
 ) -> None:
     from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
         V2BeamDecodeGraph,
     )
 
-    graph = object.__new__(V2BeamDecodeGraph)
-    graph.context, graph.input_buffers, graph.original_model = object(), object(), object()
-    graph.signature = shared.BeamDecodeGraphSignature(2, 4, 8)
-    graph.descriptor = object()
+    class Workspace:
+        pass
+
+    worker = SimpleNamespace(
+        model=object(), _beam_context=object(), _gr_onela_workspace=Workspace()
+    )
+    workspace = weakref.ref(worker._gr_onela_workspace)
+    monkeypatch.setattr(
+        shared, "_BeamDecodeModel", lambda *_: SimpleNamespace(concrete_cudagraph_entries={})
+    )
+    graph = V2BeamDecodeGraph(worker, 4)
+    graph.select(2, 4)
+    graph.context = worker._beam_context
     graph._bindings = {graph.signature: (graph.context, None, None)}
     entry = SimpleNamespace(cudagraph=Mock(), output=object())
-    graph.wrapper = SimpleNamespace(concrete_cudagraph_entries={graph.descriptor: entry})
-    graph.worker = SimpleNamespace(
-        _beam_context=graph.context,
-        _gr_v2_runtime=V2RuntimeState(inputs=graph.input_buffers),
-        model=graph.wrapper if installed else graph.original_model,
-    )
-    graph.runtime = get_v2_runtime(graph.worker)
+    graph.wrapper.concrete_cudagraph_entries[graph.descriptor] = entry
+    if installed:
+        graph.install()
+    graph.runtime = get_v2_runtime(worker)
+    graph.input_buffers = graph.runtime.inputs
     if replacement is not None:
         setattr(graph.runtime if replacement == "inputs" else graph.worker, replacement, object())
         with pytest.raises(RuntimeError, match=message):
             graph.replay()
         entry.cudagraph.replay.assert_not_called()
+        if replacement == "_gr_onela_workspace":
+            assert workspace() is None
     else:
         assert graph.replay() is entry.output
         entry.cudagraph.replay.assert_called_once_with()

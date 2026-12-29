@@ -188,7 +188,7 @@ def test_v2_decode_layer_overrides_are_local_to_the_call() -> None:
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
     from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
 
-    native, proxy = object(), object()
+    native, proxy = object(), SimpleNamespace(pending=None)
     layers = {"fa": object(), "gdn": native}
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(
@@ -202,6 +202,7 @@ def test_v2_decode_layer_overrides_are_local_to_the_call() -> None:
     positions = torch.arange(4)
     batch = object.__new__(OneLABatch)
     batch.layers = {"gdn": proxy}
+    batch._pending = (torch.ones(1, 4, dtype=torch.bool), torch.empty(1, 4, 0))
     batch.mrope_num_dims = 3
     owner = SimpleNamespace(
         input_ids=torch.arange(4),
@@ -215,6 +216,9 @@ def test_v2_decode_layer_overrides_are_local_to_the_call() -> None:
 
     def model(input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         seen.append(get_forward_context().no_compile_layers)
+        if seen[-1]["gdn"] is proxy:
+            assert proxy.pending is batch._pending
+            proxy.pending = None
         return positions
 
     worker.model = model

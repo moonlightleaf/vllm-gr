@@ -21,6 +21,7 @@ def test_resolve_onela_parents(width: int, slots: int) -> None:
     parents = torch.full((1, slots + 2, width), -1, dtype=torch.int32)
     written = torch.empty((slots, width), device="cuda", dtype=torch.bool)
     paths = torch.empty((1, width, slots), device="cuda", dtype=torch.int32)
+    progress = torch.empty(2, device="cuda", dtype=torch.int32)
     error = torch.zeros(1, device="cuda", dtype=torch.int32)
     expected: list[list[int]] = [[] for _ in range(width)]
     for step in range(slots + 1):
@@ -29,8 +30,10 @@ def test_resolve_onela_parents(width: int, slots: int) -> None:
             rows = [(width - 1 - i // 2 + step) % width for i in range(width)]
             parents[0, step] = torch.tensor(rows)
             expected = [expected[row] + [row] for row in rows]
-        result = resolve_onela_parents(parents.cuda(), active, written, paths, error, step, 6)
-        assert result.tolist() == [expected]
+        resolve_onela_parents(
+            parents.cuda(), active, written, paths, error, step, 6, progress=progress
+        )
+        assert paths[:, :, :step].tolist() == [expected]
         assert active.all() and not error.item()
     assert written.all()
 
@@ -42,9 +45,10 @@ def test_unwritten_or_out_of_range_parent(bad: int) -> None:
     written = torch.tensor([[True, False, True]], device="cuda")
     active = torch.tensor([[True, True, False]], device="cuda")
     paths = torch.empty((1, 3, 1), device="cuda", dtype=torch.int32)
+    progress = torch.empty(2, device="cuda", dtype=torch.int32)
     error = torch.zeros(1, device="cuda", dtype=torch.int32)
-    result = resolve_onela_parents(parents, active, written, paths, error, 1, 6)
-    assert result.tolist() == [[[-1], [0], [-1]]]
+    resolve_onela_parents(parents, active, written, paths, error, 1, 6, progress=progress)
+    assert paths.tolist() == [[[-1], [0], [-1]]]
     assert active.tolist() == [[False, True, False]]
     assert error.item() == 6
 
@@ -53,17 +57,39 @@ def test_parent_links_and_failures_are_local_to_each_prompt() -> None:
     parents = torch.full((2, 4, 3), -1, device="cuda", dtype=torch.int32)
     written = torch.empty((4, 3), device="cuda", dtype=torch.bool)
     paths = torch.empty((2, 3, 2), device="cuda", dtype=torch.int32)
+    progress = torch.empty(2, device="cuda", dtype=torch.int32)
     error = torch.zeros(2, device="cuda", dtype=torch.int32)
     active = torch.tensor([[True, False, True], [True, True, True]], device="cuda")
-    resolve_onela_parents(parents, active, written, paths, error, 0, 6)
+    resolve_onela_parents(parents, active, written, paths, error, 0, 6, progress=progress)
     parents[:, 1] = torch.tensor([[2, 0, 2], [1, 1, 0]], device="cuda")
     active.fill_(True)
-    resolve_onela_parents(parents, active, written, paths, error, 1, 6)
+    resolve_onela_parents(parents, active, written, paths, error, 1, 6, progress=progress)
     assert error.tolist() == [0, 0]
     assert written.tolist() == [[True, False, True], [True] * 3, [True] * 3, [True] * 3]
     # Parent 3 would alias the next request if indexed across a flat batch.
     parents[:, 2] = torch.tensor([[3, 1, 0], [1, 2, 2]], device="cuda")
-    result = resolve_onela_parents(parents, active, written, paths, error, 2, 6)
-    assert result.tolist() == [[[-1, -1], [0, 1], [2, 0]], [[1, 1], [0, 2], [0, 2]]]
+    resolve_onela_parents(parents, active, written, paths, error, 2, 6, progress=progress)
+    assert paths.tolist() == [[[-1, -1], [0, 1], [2, 0]], [[1, 1], [0, 2], [0, 2]]]
     assert active.tolist() == [[False, True, True], [True] * 3]
     assert error.tolist() == [6, 0]
+
+
+@pytest.mark.parametrize("slots", [0, 1, 3, 6])  # type: ignore[misc]
+def test_publish_live_depth_without_repacking_paths(slots: int) -> None:
+    batch, width, depth = 2, 4, 6
+    parents = torch.zeros((batch, slots + 2, width), device="cuda", dtype=torch.int32)
+    parents[1].fill_(width - 1)
+    written = torch.zeros((depth * batch, width), device="cuda", dtype=torch.bool)
+    paths = torch.full((batch, width, depth), -1, device="cuda", dtype=torch.int32)
+    error = torch.zeros(batch, device="cuda", dtype=torch.int32)
+    active = torch.ones((batch, width), device="cuda", dtype=torch.bool)
+    progress = torch.full((2,), -1, device="cuda", dtype=torch.int32)
+    for step in range(slots + 1):
+        resolve_onela_parents(parents, active, written, paths, error, step, 6, progress=progress)
+        assert progress.tolist() == [step, slots]
+        assert paths[0, :, :step].eq(0).all()
+        assert paths[1, :, :step].eq(width - 1).all()
+        assert paths[:, :, step:].eq(-1).all()
+    assert written[: batch * slots].all()
+    assert not written[batch * slots :].any()
+    assert not error.any()

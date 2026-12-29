@@ -202,7 +202,7 @@ def test_calibration_roundtrip_and_lookup(monkeypatch, tmp_path):
     assert policy.load_calibration(fingerprint, geometry | {"dim": 64}, settings=settings) is None
 
 
-@pytest.mark.parametrize("source", ["persisted", "measured", "disabled", "failed"])
+@pytest.mark.parametrize("source", ["persisted", "measured", "disabled", "failed", "off"])
 def test_startup_calibration_is_a_fixed_memory_snapshot(monkeypatch, tmp_path, source):
     from dataclasses import replace
     from unittest.mock import Mock
@@ -226,23 +226,32 @@ def test_startup_calibration_is_a_fixed_memory_snapshot(monkeypatch, tmp_path, s
         cache_config=SimpleNamespace(block_size=16),
     )
     worker.vllm_config = engine_config(
-        prefix_calibration_path=str(path), prefix_calibration=source != "disabled"
+        prefix_calibration_path=str(path),
+        prefix_calibration=source != "disabled",
+        prefix_policy="off" if source == "off" else "auto",
     )
+
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("unexpected prefix calibration I/O")
+
     measure = Mock(return_value=calibration)
     monkeypatch.setattr(calibrate, "device_fingerprint", lambda index: fingerprint)
     monkeypatch.setattr(calibrate, "calibrate_prefix_device", measure)
     if source == "persisted":
         policy.store_calibration(fingerprint, geometry, calibration, settings=settings)
+    elif source in ("disabled", "off"):
+        monkeypatch.setattr(calibrate, "load_calibration", unexpected_io)
+        monkeypatch.setattr(calibrate, "store_calibration", unexpected_io)
     elif source == "failed":
         measure.side_effect = RuntimeError("calibration unavailable")
 
     result = calibrate.ensure_prefix_calibration(worker)
-    assert result == (None if source in ("disabled", "failed") else calibration)
+    assert result == (None if source in ("disabled", "failed", "off") else calibration)
     assert (
         policy.get_calibration(worker._gr_prefix_calibrations, dict(fingerprint), dict(geometry))
         is result
     )
-    if source in ("persisted", "disabled"):
+    if source in ("persisted", "disabled", "off"):
         measure.assert_not_called()
     else:
         measure.assert_called_once()
@@ -251,11 +260,9 @@ def test_startup_calibration_is_a_fixed_memory_snapshot(monkeypatch, tmp_path, s
     path.write_text("entries: [", encoding="utf-8")
     path.unlink()
 
-    def unexpected_io(*args, **kwargs):
-        pytest.fail("calibration I/O after startup")
-
     monkeypatch.setattr(policy, "calibration_path", unexpected_io)
     monkeypatch.setattr(calibrate, "load_calibration", unexpected_io)
+    monkeypatch.setattr(calibrate, "store_calibration", unexpected_io)
     monkeypatch.setattr(calibrate, "calibrate_prefix_device", unexpected_io)
     assert calibrate.ensure_prefix_calibration(worker) is result
     calibrations = worker._gr_prefix_calibrations
