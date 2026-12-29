@@ -31,3 +31,22 @@ class CudaGRWorker(Worker):
         from .v2.model_runner import CudaGRModelRunnerV2
 
         return CudaGRModelRunnerV2(self.vllm_config, self.device)
+
+    def compile_or_warm_up_model(self):
+        from .v2.model_runner import CudaGRModelRunnerV2
+
+        # Only the initial, exclusive KV sizing pass may borrow state rows.
+        # A later warmup under preserve_serving_state can have parked sessions.
+        runner = self.model_runner
+        if (
+            not isinstance(runner, CudaGRModelRunnerV2)
+            or getattr(runner, "_gr_beam_kv_cache_mapping", None) is None
+            or runner.extensible_kv_cache is None
+            or runner.block_tables.redirect_writes_to_null_block
+        ):
+            return super().compile_or_warm_up_model()
+        runner._gr_sizing = True
+        try:
+            return super().compile_or_warm_up_model()
+        finally:
+            runner._gr_sizing = False

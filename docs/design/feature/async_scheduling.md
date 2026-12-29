@@ -192,7 +192,8 @@ With [Decode graphs enabled](../../configuration/README.md#qwen35-text-beam-sear
 the CUDA V2 runner uses the same Beam graph registry as OneRec. At startup
 it retains one forward graph per successfully captured batch size and fixed
 Beam width. Capture uses masked lanes and empty prompt bindings. Each batch
-that needs Decode fills the slot table before eager Prefill. The addresses stay fixed
+that needs Decode fills the slot table before [Prefill](cuda_prefill_graph.md#hybrid-beam-prefill).
+The addresses stay fixed
 across batches, while the slot IDs follow the current prompt order.
 
 Parent resolution runs outside the graph. It writes the current step and

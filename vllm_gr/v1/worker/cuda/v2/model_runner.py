@@ -51,6 +51,16 @@ class CudaGRModelRunnerV2(GPUModelRunner):
     cancel_finished_gr = cancel_finished_stage
     gr_graph_status = _stage_graph_status
 
+    _gr_sizing = False
+
+    def prepare_attn(self, input_batch):
+        tables, mappings = super().prepare_attn(input_batch)
+        if self._gr_sizing and self.block_tables.redirect_writes_to_null_block:
+            from vllm_gr.v1.worker.cuda.v2.gdn_prefill import prepare_sizing_slots
+
+            prepare_sizing_slots(self, input_batch, tables)
+        return tables, mappings
+
     def reload_weights(self, *args, **kwargs):
         # A backbone-only update can change the distribution even when the
         # head loader never runs. Never write new samples under the old key.

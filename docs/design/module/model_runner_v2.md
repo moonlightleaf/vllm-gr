@@ -72,7 +72,7 @@ The V2 runner also has these limits:
   remediations.
 - Startup Decode capture covers only configured batch sizes that fit
   the effective Beam admission limit.
-- Capture is disabled entirely when `beam_max_decode_steps <= 1`, because a
+- Decode capture is disabled when `beam_max_decode_steps <= 1`, because a
   one-token session completes in Prefill and never replays a Decode graph.
 - A runtime capture refusal is recorded per `(batch_size, width,
   prefix_length_bucket)` geometry for the runtime generation; replay of a

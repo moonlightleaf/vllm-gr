@@ -74,10 +74,17 @@ def test_cuda_runner_default_ignores_retired_environment(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "beam_enabled,failure", [(False, None), (True, None), (False, "native"), (True, "decode")]
+    "beam_enabled,sizing,failure",
+    [
+        (False, False, None),
+        (True, False, None),
+        (True, True, None),
+        (False, False, "native"),
+        (True, False, "decode"),
+    ],
 )
 def test_capture_order_and_failure_propagation(
-    monkeypatch: pytest.MonkeyPatch, beam_enabled: bool, failure: str | None
+    monkeypatch: pytest.MonkeyPatch, beam_enabled: bool, sizing: bool, failure: str | None
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_prefix_calibrate
     from vllm_gr.v1.worker.cuda.v2 import gpu_prefill_graph_runner_v2 as prefill
@@ -87,6 +94,8 @@ def test_capture_order_and_failure_propagation(
         cudagraph_manager=None,
     )
     events = Mock()
+    worker._gr_sizing = sizing
+    worker.extensible_kv_cache = SimpleNamespace(min_committed_blocks=1, commit=events.commit)
     events.native.return_value = 17
     monkeypatch.setattr(resources, "startup_decode_batches", lambda _: (1,))
     monkeypatch.setattr(beam_prefix_calibrate, "ensure_prefix_calibration", events.calibrate)
@@ -97,6 +106,8 @@ def test_capture_order_and_failure_propagation(
     if beam_enabled:
         expected = [call.plan(worker), call.calibrate(worker), *expected]
         expected.append(call.decode(worker, True, profile_only=False))
+        if sizing:
+            expected.insert(0, call.commit(1, shrink=True))
 
     def native(runner: Any) -> int:
         return cast(int, events.native(runner))
@@ -201,6 +212,7 @@ def test_profile_capture_includes_decode_without_freezing(
         if gr_plan
         else SimpleNamespace()
     )
+    manager._has_gdn = False
     manager._max_full_descs_to_capture = 2
     samples: list[int] = []
     manager._capture_mem_samples = samples

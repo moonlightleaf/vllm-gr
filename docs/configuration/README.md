@@ -242,27 +242,40 @@ with GRLLM(
 ```
 
 Qwen3.5 uses the same [Beam graph settings](#beam-graph-execution) as OneRec.
-To replay the fixed-width [Decode forward](../design/feature/async_scheduling.md#hybrid-decode-cuda-graphs),
-change the following settings in the example.
+To enable both graphs in the example, pass `enforce_eager=False` and
+`compilation_config={"mode": 0, "cudagraph_mode": "FULL_AND_PIECEWISE"}`
+to `GRLLM`. Set `prefill_graph_enabled=True` and `beam_graph_enabled=True`
+in `gr`. Keep `dense_prefill="off"`. On CUDA, vLLM 0.36 enables Breakable
+CUDA graphs by default for Qwen3.5. To request this explicitly, set
+`VLLM_USE_BREAKABLE_CUDAGRAPH=1` before startup.
 
-| Setting | Eager | Decode graph |
-| --- | --- | --- |
-| `enforce_eager` | `True` | `False` |
-| `gr.beam_graph_enabled` | `False` | `True` |
-| `gr.max_decode_steps` (unconstrained) | 1 to 8 | 2 to 8 |
+| Execution | `gr.prefill_graph_enabled` | `gr.beam_graph_enabled` | `compilation_config.cudagraph_mode` |
+| --- | --- | --- | --- |
+| [Prefill](../design/feature/cuda_prefill_graph.md#hybrid-beam-prefill) and [Decode](../design/feature/async_scheduling.md#hybrid-decode-cuda-graphs) | `True` | `True` | `"FULL_AND_PIECEWISE"` |
+| Prefill only | `True` | `False` | `"FULL_AND_PIECEWISE"` |
+| Decode only | `False` | `True` | `"NONE"` |
 
-When `enforce_eager=False`, also pass `compilation_config={"mode": 0, "cudagraph_mode": "NONE"}`
-to `GRLLM` to disable native vLLM compilation and graphs. GR captures its own
-Decode graphs at startup for the admitted prompt counts in `gr.beam_batch_sizes`.
-As with OneRec, `enforce_eager=True` takes precedence over the Beam graph
-switch, and a one-token deployment skips Decode capture.
-If vLLM logs that it skipped native capture, check
-`llm.llm_engine.collective_rpc("get_gr_worker_readiness")[0]["graph"]`
-for the GR worker's captured shapes and per-batch fallback reasons.
+For hybrid Beam, leave native compilation disabled (`mode=0`).
+Use `"FULL"` or `"PIECEWISE"` to request just that Prefill capture mode.
+With a fixed KV budget, vLLM checks that the available Mamba block count
+covers `max_num_seqs` before enabling FULL, including in combined mode.
+The Beam batch limit alone does not determine the required KV capacity.
 
-Both modes use eager Prefill, so keep `gr.prefill_graph_enabled=False` and
-`gr.dense_prefill="off"`. A request with `max_tokens=1` ends after Prefill
-even when the engine has captured Decode graphs.
+`gr.prefill_token_buckets` sets the grid for the total prompt tokens in a
+batch. Padding can change floating-point results and even the top-ranked
+beam. For example, the two prompts above have five tokens in total. On
+Qwen3.5-0.8B, padding to 128 changed the second prompt's top result in a
+local check. Adding 5 to the configured buckets avoided padding and restored
+the eager tokens and scores for this batch. Check representative inputs
+when choosing buckets.
+
+`enforce_eager=True` disables both graphs. A one-token deployment skips
+Decode capture. A request with `max_tokens=1` ends after Prefill even on
+a multi-token deployment.
+
+GR captures its own Decode graphs for the admitted `gr.beam_batch_sizes`.
+Check `llm.llm_engine.collective_rpc("get_gr_worker_readiness")[0]["graph"]`
+for the captured Decode shapes and per-batch fallback reasons.
 
 For a [three-level SID table](#constraint-table), set `constraint_mode="table"`,
 configure `constraint_table` with the tokenizer and artifact digests, and use
@@ -289,8 +302,9 @@ The [Decode integration test](../../tests/e2e/test_qwen35_hybrid_decode_gpu.py)
 follows the selected parents with independent native GDN states at width 20
 and compares layer outputs bit for bit at batch sizes 1, 2 and 4.
 The [graph test](../../tests/e2e/test_qwen35_hybrid_graph_gpu.py) compares
-Decode logits bit for bit with eager execution across batch sizes and output
-lengths. It also checks that a two-token deployment can fall back to eager
+GDN prompt states and logits against an equally padded Prefill without
+replay. It checks Decode logits bit for bit against eager execution across
+batch sizes and output lengths. It also checks that a two-token deployment can fall back to eager
 Decode for one batch size while replaying the others.
 The [table test](../../tests/e2e/test_qwen35_hybrid_table_gpu.py)
 checks each prompt's ranked tokens and cumulative scores against an FP32
@@ -368,10 +382,9 @@ and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
 ### Beam graph execution
 
 Set `enforce-eager: true` (`enforce_eager=True` in Python) for a graph-free
-reference. This generally takes precedence over both GR graph switches.
-[Qwen3.5 on CUDA](#qwen35-text-beam-search-on-cuda) always requires
-`gr.prefill_graph_enabled=False` and `gr.dense_prefill="off"`. The Beam
-Decode switch can remain enabled when enforcing eager execution.
+reference. This takes precedence over both GR graph switches.
+[Qwen3.5 on CUDA](#qwen35-text-beam-search-on-cuda) uses paged full
+attention with `gr.dense_prefill="off"`.
 
 With `enforce-eager: false`, the switches independently allow GR Prefill
 and FULL Beam Decode graphs. Replay requires a supported shape and a

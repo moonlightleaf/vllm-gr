@@ -13,7 +13,7 @@ from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
@@ -33,6 +33,9 @@ from vllm_gr.v1.worker.prefill_graph_common import (
     get_prefill_graph_capture_num_reqs,
     is_prefill_graph_enabled,
 )
+
+if TYPE_CHECKING:
+    from vllm_gr.v1.worker.cuda.v2.gdn_prefill import GDNCaptureState
 
 logger = init_logger(__name__)
 
@@ -120,8 +123,7 @@ class PrefillCapturePlan:
     max_model_len: int | None = None
 
     @classmethod
-    def for_runner(cls, runner: Any) -> PrefillCapturePlan:
-        manager = runner.cudagraph_manager
+    def for_runner(cls, runner: Any, mode: CUDAGraphMode | None = None) -> PrefillCapturePlan:
         batch_limit = beam_execution_batch_limit(runner.scheduler_config)
         batch_sizes = tuple(
             b for b in get_prefill_graph_capture_num_reqs(runner.vllm_config) if b <= batch_limit
@@ -139,14 +141,18 @@ class PrefillCapturePlan:
         buckets = tuple(
             sorted({size for size in get_gpu_prefill_buckets(runner) if 0 < size <= limit})
         )
-        mode = manager.cudagraph_mode
+        effective = runner.cudagraph_manager.cudagraph_mode if mode is None else mode
         return cls(
             buckets,
-            mode.has_full_cudagraphs(),
-            mode.has_piecewise_cudagraphs(),
+            effective.has_full_cudagraphs(),
+            effective.has_piecewise_cudagraphs(),
             batch_sizes,
             context or None,
         )
+
+    @property
+    def max_batch_size(self) -> int:
+        return max(self.batch_sizes, default=0)
 
     def descriptors(self) -> dict[CUDAGraphMode, list[BatchExecutionDescriptor]]:
         result = {}
@@ -156,7 +162,7 @@ class PrefillCapturePlan:
                 for size in reversed(self.buckets)
             ]
         if self.full and self.buckets:
-            # vLLM 0.30 distributes dummy tokens evenly over request rows.
+            # vLLM distributes dummy tokens evenly over request rows.
             result[CUDAGraphMode.FULL] = [
                 BatchExecutionDescriptor(CUDAGraphMode.FULL, size, batch)
                 for size in reversed(self.buckets)
@@ -177,7 +183,12 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
         self._native_manager = native
         self.plan = plan
         self.runner = runner
-        self._require_fresh = deployment_for(runner.vllm_config).dense_prefill != "off"
+        self._has_gdn = getattr(runner, "_gr_beam_kv_cache_mapping", None) is not None
+        self._gdn_state: GDNCaptureState | None = None
+        self._allow_full_padding = True
+        self._require_fresh = (
+            self._has_gdn or deployment_for(runner.vllm_config).dense_prefill != "off"
+        )
         self._prefill_scope: Any = None
         self._capture_finished = False
         self._successful: set[BatchExecutionDescriptor] = set()
@@ -200,6 +211,33 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
         # Do not append the native mixed/decode plan: Beam owns its decode
         # graph, and the shared Prefill plan already includes native sizes.
         self._capture_descs = self.plan.descriptors()
+        if self._has_gdn:
+            from vllm_gr.v1.worker.cuda.v2.gdn_prefill import (
+                filter_captures,
+                supports_full_padding,
+            )
+
+            # Native PW divides a dummy batch over max_num_reqs. Use the
+            # admitted Beam limit so GDN never borrows a state row for each
+            # scheduler slot. The PW graph key still contains only tokens.
+            self._allow_full_padding = supports_full_padding()
+            self.max_num_reqs = self.plan.max_batch_size
+            if self.max_num_reqs:
+                filter_captures(self.runner, self._capture_descs, self.use_breakable_cg)
+            else:
+                self._capture_descs.clear()
+
+    def prepare_capture(self, *, profile_only: bool) -> None:
+        """Prepare inputs before native capture starts accounting graph bytes."""
+        if profile_only:
+            # Measure the whole nonuniform GR grid in the throwaway pool.
+            # Leave no samples for native two-graph extrapolation.
+            self._max_full_descs_to_capture = None
+            self._capture_mem_samples = None
+        if self._has_gdn and self.needs_capture() and self._gdn_state is None:
+            from vllm_gr.v1.worker.cuda.v2.gdn_prefill import GDNCaptureState
+
+            self._gdn_state = GDNCaptureState(self)
 
     def clear(self) -> None:
         """Retire this model's captures before reload or shutdown."""
@@ -207,6 +245,7 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
         self._graphs_captured = False
         self._prefill_scope = None
         self.graphs.clear()
+        self._gdn_state = None
         self.hidden_states = None
         self.aux_hidden_states.clear()
         self.intermediate_tensors = None
@@ -232,6 +271,15 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
             return
         if self.graphs or self.hidden_states is not None:
             raise RuntimeError("GR Prefill capture must start with unbound output storage")
+        if self._has_gdn:
+            if self._gdn_state is None:
+                raise RuntimeError("GDN Prefill storage must be prepared before capture")
+            # Adapt only ModelCudaGraphManager.capture's model_state
+            # argument. Never swap the state used by the live runner.
+            if len(args) > 1:
+                args = (args[0], self._gdn_state, *args[2:])
+            else:
+                kwargs["model_state"] = self._gdn_state
         plan = self._capture_descs
         try:
             # The largest PW warmup (or FULL if PW is disabled) allocates
@@ -255,8 +303,8 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                     desc.num_reqs,
                 )
                 try:
-                    # These graphs replay only for fresh prompts when dense
-                    # Prefill is requested (see beam_dense_prefill).
+                    # Dense attention and GDN FULL captures both require
+                    # fresh prompts at replay.
                     with fresh_prefill_capture():
                         super().capture(*args, **kwargs)
                 except RuntimeError as error:
@@ -320,6 +368,7 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                 piecewise = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, bucket, None)
                 if (
                     in_prefill
+                    and (self._allow_full_padding or bucket == num_tokens)
                     and is_prefill_phase_batch_v2(
                         self.runner,
                         self._prefill_scope,
@@ -330,6 +379,15 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                 ):
                     result = full
                 elif piecewise in self._successful:
+                    # Padding a sampler warmup or health probe would turn
+                    # dummy Decode rows into GDN Prefills writing the null slot.
+                    if (
+                        not in_prefill
+                        and self._has_gdn
+                        and uniform_token_count == 1
+                        and bucket > num_tokens
+                    ):
+                        return result
                     result = piecewise
         if in_prefill:
             self.dispatch_counts[result.cg_mode.name] += 1
@@ -370,6 +428,8 @@ def install_prefill_graph_manager_v2(runner: Any) -> None:
         or runner.use_aux_hidden_state_outputs
         or runner.supports_mm_inputs
     ):
+        if getattr(runner, "_gr_beam_kv_cache_mapping", None) is not None:
+            raise ValueError("Hybrid Beam Prefill requires the GR V2 graph manager")
         logger.info("GR Prefill plan unavailable for this configuration; keeping native V2 graphs")
         return
     if native._graphs_captured or native.graphs or native.hidden_states is not None:

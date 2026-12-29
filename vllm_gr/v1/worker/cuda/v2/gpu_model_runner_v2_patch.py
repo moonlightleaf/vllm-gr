@@ -184,18 +184,23 @@ def make_patched_initialize_kv_cache_v2(original: Any) -> Any:
 
             model_spec = verify_hybrid_beam_limits(self.vllm_config)
             validate_gr_execution_runtime(self.vllm_config)
+            is_profiling = args[1] if len(args) > 1 else kwargs.get("is_profiling", False)
+            if is_profiling:
+                from vllm_gr.v1.worker.cuda.v2.gdn_prefill import reserve_profile_slots
+
+                reserve_profile_slots(self, args[0] if args else kwargs["kv_cache_config"])
         result = original(self, *args, **kwargs)
+        if model_spec is not None:
+            from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
+
+            mapping = get_beam_kv_cache_mapping(model_spec, self.kv_cache_config)
+            v2_resources.bind_beam_kv_cache(self, model_spec, mapping)
         if beam_enabled:
             from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
                 install_prefill_graph_manager_v2,
             )
 
             install_prefill_graph_manager_v2(self)
-        if model_spec is not None:
-            from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
-
-            mapping = get_beam_kv_cache_mapping(model_spec, self.kv_cache_config)
-            v2_resources.bind_beam_kv_cache(self, model_spec, mapping)
         return result
 
     setattr(initialize_kv_cache, _WORKER_V2_KV_PATCH_MARKER, True)
@@ -254,6 +259,11 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
                 install_prefill_graph_manager_v2,
             )
 
+            # Native sizing remaps the same number of blocks it measured.
+            # Return the synthetic GDN rows before calibration and capture.
+            if getattr(self, "_gr_sizing", False):
+                cache = self.extensible_kv_cache
+                cache.commit(cache.min_committed_blocks, shrink=True)
             install_prefill_graph_manager_v2(self)
             # Destroy temporary calibration graphs before Prefill captures a
             # cuBLAS workspace on a stream they may reuse. Decode startup
@@ -262,13 +272,8 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
                 with torch.inference_mode():
                     ensure_prefix_calibration(self)
             manager = self.cudagraph_manager
-            if profile_only and isinstance(manager, GRPrefillCudaGraphManager):
-                # GR's token/request grid has nonuniform per-graph costs.
-                # Measure the full GR plan in the native throwaway pool
-                # rather than extrapolating two FULL samples. Leave its sample list
-                # empty so native extrapolation returns the measured total.
-                manager._max_full_descs_to_capture = None
-                manager._capture_mem_samples = None
+            if isinstance(manager, GRPrefillCudaGraphManager):
+                manager.prepare_capture(profile_only=profile_only)
             res = _orig_capture_model(self, *args, **kwargs)
 
             before_decode = torch.accelerator.get_memory_info()[0]

@@ -307,6 +307,14 @@ def test_install_keeps_native_for_disabled_or_unsupported(
     assert runner.cudagraph_manager is before
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_hybrid_prefill_rejects_unsupported_manager(runner: SimpleNamespace) -> None:
+    runner._gr_beam_kv_cache_mapping = object()
+    runner.use_aux_hidden_state_outputs = True
+    with pytest.raises(ValueError, match="Hybrid Beam Prefill requires the GR V2 graph manager"):
+        pg2.install_prefill_graph_manager_v2(runner)
+
+
 def test_replacing_bound_manager_is_error(runner: SimpleNamespace) -> None:
     runner.cudagraph_manager.hidden_states = torch.empty(512, 4)
     with pytest.raises(RuntimeError, match="after output storage is bound"):
@@ -587,6 +595,142 @@ def test_dense_prefill_capture_scope_and_fresh_replay(
         assert manager.dispatch(1, 127, None).cg_mode == Mode.PIECEWISE
         runner.req_states.num_computed_tokens_np[0] = 0
         assert manager.dispatch(1, 127, None).cg_mode == Mode.FULL
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("sm", [90, 120])  # type: ignore[misc]
+def test_gdn_prefill_uses_the_shared_grid(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, sm: int
+) -> None:
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        _FI_GDN_PREFILL_CP_MIN_TOKENS as threshold,
+    )
+
+    from vllm_gr.v1.worker.cuda.v2 import gdn_prefill as gdn
+
+    fake_capture(monkeypatch)
+    monkeypatch.setattr(native, "is_breakable_cudagraph_enabled", lambda _: True)
+    monkeypatch.setattr(native.current_platform, "num_compute_units", lambda _: 32)
+    monkeypatch.setattr(
+        native.current_platform, "is_device_capability", lambda capability: capability == sm
+    )
+    monkeypatch.setattr(gdn, "_supports_full", lambda layer: True)
+    runner.device = torch.device("cpu")
+    runner.max_num_reqs = 4
+    runner.model_state = object()
+    runner.attn_groups = [[object()] for _ in range(3)]
+    runner.extensible_kv_cache = None
+    runner.kv_cache_config = SimpleNamespace(num_blocks=9)
+    runner._gr_beam_kv_cache_mapping = SimpleNamespace(
+        groups=runner.attn_groups,
+        full_attention_group_id=1,
+        layers=[SimpleNamespace(kv_cache_group_id=i, layer_name=str(i)) for i in range(3)],
+    )
+    runner.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "0": SimpleNamespace(num_v_heads=32, tp_size=1),
+            "2": SimpleNamespace(num_v_heads=16, tp_size=1),
+        }
+    )
+    plan = pg2.PrefillCapturePlan((1, threshold - 1, threshold), True, True, (1, 2))
+    manager = pg2.GRPrefillCudaGraphManager(runner, plan)
+    # Even a token-only PW capture uses at most two admitted rows, not
+    # four scheduler slots. Two rows x two GDN groups, plus block zero.
+    assert manager.max_num_reqs == 2
+    runner.kv_cache_config.num_blocks = 4
+    with pytest.raises(ValueError, match="5 KV blocks"):
+        manager.prepare_capture(profile_only=False)
+    runner.kv_cache_config.num_blocks = 5
+    manager.prepare_capture(profile_only=False)
+    manager.capture()
+    captured = manager._gdn_state
+    assert captured is not None
+    manager.prepare_capture(profile_only=False)
+    assert manager._gdn_state is captured
+    assert native.BatchExecutionDescriptor(Mode.FULL, threshold, 2) in manager.graphs
+    assert native.BatchExecutionDescriptor(Mode.FULL, threshold, 1) not in manager.graphs
+    assert manager.dispatch(1, 1, 1).cg_mode == Mode.PIECEWISE
+    assert manager.dispatch(2, 2, 1).cg_mode == Mode.NONE
+    with manager.prefill_scope(scheduled()):
+        # Only FULL requires zero prior history.
+        assert manager.dispatch(1, 1, 1).cg_mode == Mode.PIECEWISE
+        runner.req_states.num_computed_tokens_np[0] = 0
+        assert manager.dispatch(1, 1, 1).cg_mode == Mode.FULL
+        expected = Mode.PIECEWISE if sm == 90 else Mode.FULL
+        assert manager.dispatch(1, threshold - 2, None).cg_mode == expected
+        assert manager.dispatch(1, threshold - 1, None).cg_mode == Mode.FULL
+        assert manager.dispatch(1, threshold, None).cg_mode == Mode.PIECEWISE
+        assert manager.dispatch(1, threshold + 1, None).cg_mode == Mode.NONE
+    manager.clear()
+    assert manager._gdn_state is None
+
+    # A non-fused layer rules out FULL, without changing the bucket grid.
+    monkeypatch.setattr(gdn, "_supports_full", lambda layer: layer.num_v_heads == 32)
+    manager = pg2.GRPrefillCudaGraphManager(runner, plan)
+    assert list(manager._capture_descs) == [Mode.PIECEWISE]
+    assert manager.plan is plan
+    for buckets in ((1,), (threshold,)):
+        full_only = pg2.PrefillCapturePlan(buckets, True, False, (2,))
+        assert not pg2.GRPrefillCudaGraphManager(runner, full_only).needs_capture()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_gdn_profile_resizes_temporary_storage_once(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm.v1.core import kv_cache_config_builder
+
+    from vllm_gr.v1.worker.cuda.v2.gdn_prefill import reserve_profile_slots
+
+    set_deployment(runner.vllm_config, beam_batch_sizes=(1, 2), prefill_graph_enabled=True)
+    runner.compilation_config = runner.vllm_config.compilation_config
+    runner.compilation_config.cudagraph_mode = Mode.FULL_AND_PIECEWISE
+    runner.cudagraph_manager = None  # Native KV init has not created a manager yet.
+    groups = [object(), object(), object()]
+    config = SimpleNamespace(num_blocks=2, kv_cache_groups=groups, kv_cache_tensors=[object()])
+    resized = SimpleNamespace(num_blocks=5, kv_cache_tensors=[object()])
+    builder = Mock()
+    builder.get_kv_cache_config_from_groups.return_value = resized
+    monkeypatch.setattr(kv_cache_config_builder, "get_kv_cache_config_builder", lambda _: builder)
+    reserve_profile_slots(runner, config)
+    assert config.num_blocks == 5
+    assert config.kv_cache_tensors is resized.kv_cache_tensors
+    reserve_profile_slots(runner, config)
+    builder.get_kv_cache_config_from_groups.assert_called_once_with(
+        runner.vllm_config, groups, num_blocks=5
+    )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_gdn_sizing_slots_follow_requests_across_reordering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.utils import torch_utils
+
+    from vllm_gr.v1.worker.cuda.v2.gdn_prefill import prepare_sizing_slots
+
+    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)  # CPU fixture, no CUDA driver.
+    runner = SimpleNamespace(
+        _gr_beam_kv_cache_mapping=SimpleNamespace(groups=(0, 1, 2), full_attention_group_id=1),
+        kv_cache_config=SimpleNamespace(num_blocks=5),
+        extensible_kv_cache=None,
+        device=torch.device("cpu"),
+        req_states=SimpleNamespace(req_id_to_index={"r0": 127}),
+    )
+    tables = tuple(torch.zeros(2, 2, dtype=torch.int32) for _ in range(3))
+    first = SimpleNamespace(num_reqs=1, req_ids=["r0"])
+    prepare_sizing_slots(runner, first, tables)
+    assert [t[0, 0].item() for t in tables] == [1, 0, 2]
+    runner.req_states.req_id_to_index["r1"] = 3
+    for indices in ([1, 0], [0, 1]):
+        ids = torch.tensor(indices, dtype=torch.int32)
+        batch = SimpleNamespace(num_reqs=2, req_ids=[f"r{i}" for i in indices])
+        prepare_sizing_slots(runner, batch, tables)
+        assert torch.equal(tables[0][:, 0], ids * 2 + 1)
+        assert torch.equal(tables[2][:, 0], ids * 2 + 2)
+        assert not tables[1].any() and not any(table[:, 1].any() for table in tables)
 
 
 pytestmark = pytest.mark.cpu_test

@@ -9,16 +9,18 @@ real lengths, and only real tokens write to the KV cache.
 
 A FULL shape is the pair of request count `B` and scheduled-token bucket `T`.
 It must fit the token budget, request capacity and model context, and have at
-least one token per request. ModelRunner V2 pads every request up to the shape;
-how the dummy tokens are split across request rows is owned by the pinned vLLM
-version. V2 then finds the smallest bucket that fits the scheduled tokens, and
+least one token per request. ModelRunner V2 pads the packed batch to the token
+bucket. Each request keeps its actual length. V2 finds the smallest bucket
+that fits the scheduled tokens, and
 FULL replay additionally requires a successful capture at that request count
 and a compatible Prefill batch.
 
-The V2 Prefill plan is installed only for a single rank with no data-parallel
-ubatching, LoRA, speculative decoding, auxiliary hidden states, multimodal
-input or `enforce_eager`. On other configurations GR Prefill graphs do not
-exist and execution stays native.
+The V2 Prefill plan requires a single rank without data-parallel
+ubatching, LoRA, speculative decoding, auxiliary hidden states or multimodal
+input. If graph execution is requested and these conditions are unmet,
+hybrid Beam rejects startup because the native manager cannot capture fresh
+GDN prompts. Other models keep the native manager. Setting `enforce_eager`
+disables graph execution.
 
 The diagram follows V2 dispatch when its GR Prefill plan is installed.
 
@@ -46,6 +48,36 @@ not widen it. The setting only adds the small 1- and 16-token capture buckets
 that serve prefix-cache-hit tails, and only while `gr.prefill_token_buckets`
 is a GR list. With `gr.prefill_token_buckets: null` the native capture list
 is used unchanged.
+
+## Hybrid Beam Prefill
+
+[Qwen3.5](../../configuration/README.md#qwen35-text-beam-search-on-cuda) uses
+the same plan, graph manager and dispatch order as Qwen3. The plan uses
+the effective vLLM graph capabilities, including FULL when vLLM resolves
+the mode to `FULL_DECODE_ONLY`. GR owns the fresh-prompt FULL captures.
+Beam Decode has its own graph registry.
+
+During capture, the [GDN adapter](../../../vllm_gr/v1/worker/cuda/v2/gdn_prefill.py)
+marks every synthetic row as a fresh prompt, including one-token rows.
+For FULL, GDN groups build Prefill metadata and share a persistent zero
+history mask. Full attention keeps its native capture builder. Each replay
+reads live GPU query boundaries and block tables. Convolution and recurrent
+state land in the request's own slots for [OneLA Decode](async_scheduling.md#hybrid-beam-prefill-and-decode).
+
+FULL requires fused GDN convolution and FlashInfer on every GDN layer.
+Shapes that could use FlashInfer context parallelism skip FULL. On SM90,
+FULL also requires an exact token count because the FlashInfer K/V tail
+loads can read padding left unwritten by the convolution. The token grid
+stays intact. A miss tries Breakable PIECEWISE at the same
+bucket, where GDN uses the current batch metadata, then falls back to
+the unpadded native forward.
+
+During startup, GDN needs a distinct writable slot for each synthetic
+request and cache group. The Worker borrows nonzero slots during exclusive
+KV sizing and returns them before calibration. Capture reserves only
+the rows needed by its plan. PIECEWISE warmup uses at most the largest
+admitted Beam batch. The native profiler sizes its temporary cache for
+those slots. Serving uses the scheduler's allocations.
 
 ## Where attention reads the prompt
 

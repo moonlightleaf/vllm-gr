@@ -215,7 +215,6 @@ def test_reject_unsupported_runtime(
     [
         ("max_decode_steps", 9, "max_decode_steps"),
         ("sid_stage_vocab", True, "sid_stage_vocab"),
-        ("prefill_graph_enabled", True, "graphs"),
         ("dense_prefill", "fa2", "dense prefill"),
         ("prefix_policy", "auto", "prefix caching"),
     ],
@@ -456,6 +455,30 @@ def test_only_decode_requires_four_tap_gdn(monkeypatch: pytest.MonkeyPatch) -> N
     config = _config(monkeypatch, deployment={"max_decode_steps": 2})
     config.model_config.hf_text_config.linear_conv_kernel_dim = 3
     with pytest.raises(ValueError, match="hybrid Beam"):
+        validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize("steps", [1, 3])  # type: ignore[misc]
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "mode", ["NONE", "PIECEWISE", "FULL", "FULL_AND_PIECEWISE", "FULL_DECODE_ONLY"]
+)
+def test_hybrid_prefill_uses_common_graph_modes(
+    monkeypatch: pytest.MonkeyPatch, steps: int, moe: bool, mode: str
+) -> None:
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    config = _config(
+        monkeypatch, moe=moe, deployment={"prefill_graph_enabled": True, "max_decode_steps": steps}
+    )
+    config.model_config.enforce_eager = False
+    config.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode[mode]
+    )
+    validate_gr_execution_config(config)
+    assert beam_limits(config).execution_mode == ("prefill_only" if steps == 1 else "hybrid_decode")
+    config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    with pytest.raises(ValueError, match="native"):
         validate_gr_execution_config(config)
 
 
