@@ -43,7 +43,7 @@ def test_length_graphs_do_not_alias_and_new_storage_invalidates_all_buckets():
     graph.worker = SimpleNamespace()
     for bucket in (1024, 16384):
         graph.select(4, 128, bucket)
-        graph.wrapper.concrete_cudagraph_entries[graph.descriptor] = bucket
+        graph._registries[graph.signature] = {graph.descriptor: bucket}
         graph._bindings[graph.signature] = (None, None, None)
     graph.select(4, 128, 1024)
     assert graph.wrapper.concrete_cudagraph_entries[graph.descriptor] == 1024
@@ -51,7 +51,7 @@ def test_length_graphs_do_not_alias_and_new_storage_invalidates_all_buckets():
     assert graph.wrapper.concrete_cudagraph_entries[graph.descriptor] == 16384
     graph.discard_geometry(4, 128)
     assert not graph._bindings
-    assert all(not entries for entries in graph._registries.values())
+    assert not graph._registries
 
 
 def test_fixed_width_v2_captures_a_new_length_bucket(monkeypatch):

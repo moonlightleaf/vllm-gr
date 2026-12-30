@@ -22,7 +22,13 @@ pytestmark = [pytest.mark.gpu_test, pytest.mark.model_test, pytest.mark.slow, py
 
 
 def _graph_engine(
-    model_env: str, width: int, sizes: list[int], steps: int, mode: str = "NONE"
+    model_env: str,
+    width: int,
+    sizes: list[int],
+    steps: int,
+    mode: str = "NONE",
+    *,
+    decode_graph_widths: list[int] | None = None,
 ) -> Any:
     from vllm_gr.entrypoints.gr import GRLLM
 
@@ -49,6 +55,7 @@ def _graph_engine(
             prefill_graph_enabled=mode != "NONE",
             prefill_token_buckets=[1, 2, 128, 256],
             beam_graph_enabled=True,
+            decode_graph_widths=decode_graph_widths,
             worker_decision=True,
             dense_prefill="off",
         ),
@@ -60,6 +67,7 @@ def _check_replay(
     *,
     budgets: tuple[int, ...] = (8, 2, 6, 1, 7, 3, 8, 5, 4),
     fallback_size: int | None = None,
+    decode_graph_widths: list[int] | None = None,
 ) -> None:
     import torch
 
@@ -74,7 +82,9 @@ def _check_replay(
     sizes = [1, 2, 3, 4]
     with (
         record_decode_graphs(fallback_size) as graphs,
-        _graph_engine(model_env, width, sizes, max(budgets)) as llm,
+        _graph_engine(
+            model_env, width, sizes, max(budgets), decode_graph_widths=decode_graph_widths
+        ) as llm,
     ):
         ready = llm.llm_engine.collective_rpc("get_gr_worker_readiness")[0]["graph"]
         captured = {size for size in sizes if size != fallback_size}
@@ -271,6 +281,7 @@ def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
     ("model_env", "scenario"),
     [
         ("VLLM_GR_QWEN35_MODEL", "replay"),
+        ("VLLM_GR_QWEN35_MODEL", "extra_widths"),
         ("VLLM_GR_QWEN35_MODEL", "FULL_AND_PIECEWISE"),
         ("VLLM_GR_QWEN35_MODEL", "FULL"),
         ("VLLM_GR_QWEN35_MODEL", "PIECEWISE"),
@@ -305,6 +316,10 @@ if __name__ == "__main__":
             _check_prefill_replay(sys.argv[1], "FULL_AND_PIECEWISE", steps=1)
         else:
             _check_prefill_replay(sys.argv[1], sys.argv[2])
+    elif sys.argv[2] == "extra_widths":
+        # A shared deployment config may request widths for dynamic Beam.
+        # Hybrid startup must still publish only the fixed-width graphs.
+        _check_replay(sys.argv[1], budgets=(3,), decode_graph_widths=[2])
     elif sys.argv[2] == "zero_history_fallback":
         # The two-token deployment has no history storage, even at capture.
         _check_replay(sys.argv[1], budgets=(2, 1, 2), fallback_size=2)

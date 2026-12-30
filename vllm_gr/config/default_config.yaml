@@ -60,6 +60,7 @@ gr:
   # and include 1 for single requests or HTTP per-prompt fallback.
   beam_batch_sizes: [1, 2, 4]
   beam_graph_enabled: true                 # Allow Beam Decode graph replay.
+  decode_graph_widths: null                # Extra startup widths on NPU and dynamic CUDA V2. At most 8 widths including the maximum.
   prefill_graph_enabled: true              # Allow Prefill graph capture and replay.
   dense_prefill: "off"                      # CUDA fresh-prompt Prefill: off, fa2 or cudnn.
   prefill_token_buckets: [                 # Buckets T for total input tokens across requests; strictly increasing.
@@ -82,7 +83,7 @@ gr:
   admin_port: null                         # null: disable the management service; otherwise a port in 1..65535.
 
   # GPU: CUDA graphs and vocabulary projection
-  adapter_cache_enabled: false             # Cache adapters by B to avoid recapture for dynamic widths. Fixed-width Decode inputs are worker-owned.
+  adapter_cache_enabled: false             # Cache CUDA stage adapters by batch size. V2 graph reuse works with either setting.
   enable_radix_topk: false                 # Opt into Radix Top-K for fixed-width CUDA Beam Decode selection.
   prefill_flash_attn_version: auto         # auto: upgrade eligible FA2 to FA3; 2 or 3: explicit version; null: follow Decode.
   unconstrained_head_layout: transposed    # Cache a transposed LM head using extra weight memory; null: original layout.
@@ -110,7 +111,6 @@ gr:
   # NPU: Ascend graphs and execution backend
   sid_stage_vocab: false                   # Stage-specific SID vocabulary without tables; worker decision and at most 3 steps.
   decode_graph_batch_size: 1               # NPU Decode graph shape only. Cannot admit additional Beam batch sizes.
-  decode_graph_widths: null                # Extra Decode widths to warm up; null: engine width only; at most 8 widths in total.
   npu_bsnd_capture_specs: ""               # Empty: TND only. Example "256,2;512,4": total tokens and request count per shape.
                                            # B must be 1, 2, or 4; T must be a token bucket divisible by B.
   npu_xllm_beam_decision: true             # Use xLLM selection and grouped KV reorder for supported Ascend V2 Beam shapes.

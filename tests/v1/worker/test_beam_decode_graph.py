@@ -17,17 +17,24 @@ from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
 )
 
 
-def test_equal_token_counts_do_not_alias_different_beam_geometries() -> None:
-    graph = object.__new__(shared.BeamDecodeGraph)
-    graph.wrapper = SimpleNamespace(concrete_cudagraph_entries={})
-    graph._registries = {}
+def test_equal_token_counts_do_not_alias_different_beam_geometries(
+    capture_graph: tuple[Any, Mock],
+) -> None:
+    graph, _stream = capture_graph
     graph.select(2, 4)
     descriptor = graph.descriptor
-    captured = object()
-    graph.wrapper.concrete_cudagraph_entries[descriptor] = captured
+    captured = SimpleNamespace(cudagraph=object())
+
+    def forward(capturing: bool) -> None:
+        if capturing:
+            graph.wrapper.concrete_cudagraph_entries[descriptor] = captured
+
+    assert not graph._registries
+    graph.capture(forward, persistent_install=False)
     graph.select(4, 2)
     assert graph.descriptor == descriptor
     assert not graph.wrapper.concrete_cudagraph_entries
+    assert graph.signature not in graph._registries
     graph.select(2, 4)
     assert graph.wrapper.concrete_cudagraph_entries[descriptor] is captured
 
@@ -225,6 +232,7 @@ def test_capture_rotates_private_pool_only_after_last_graph_is_discarded(
     assert graph.replay() == "hidden"
     survivor.replay.assert_called_once_with()
     graph.discard_selected()
+    assert not graph._registries
     graph.select(1, 4)
     graph.capture(capture, persistent_install=False)
     assert graph.wrapper.graph_pool == (0, 102)

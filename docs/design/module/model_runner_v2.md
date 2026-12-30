@@ -1,6 +1,6 @@
 # ModelRunner V2 multi-batch execution
 
-CUDA ModelRunner V2 executes a fixed-width Beam batch as one owner. Each prompt
+CUDA ModelRunner V2 executes a Beam batch as one owner. Each prompt
 retains a native request, and the worker produces one `GRWorkerResult` per
 session (batch) carrying the per-item results. The scheduler counts logical
 requests; the worker allocates the expanded Decode rows. See
@@ -34,15 +34,30 @@ the output. Retirement removes all native request IDs in the batch.
 
 ### Decode storage
 
-ModelRunner V2 uses views of fixed worker-owned Decode
-storage and prepares configured batch shapes at startup. Capture starts with
-the largest admitted batch. At fixed Beam width this warms up the most rows
-before smaller graphs bind native scratch, avoiding stale pointers when a
-larger shape would otherwise grow that scratch. Changing the logical
-batch size selects a compatible graph or eager execution. An unsupported
-capture can fall back per shape after cleanup and a device-health check. Losing
-a graph recorded as successfully captured is an error. Profiled prefix-length
-buckets have a separate [capture policy](../feature/cuda_decode_attention.md#decode-graphs-and-fallback).
+ModelRunner V2 uses views of fixed worker-owned Decode storage
+(`V2InputBuffers`) across all batch sizes and dynamic Beam widths, and prepares
+configured `(batch_size, width)` shapes at startup. For dynamic Beam,
+`gr.decode_graph_widths` adds extra Decode input widths to the maximum
+width for each admitted batch size (at most eight distinct widths in total).
+Hybrid Beam uses only the maximum width for both memory profiling and
+startup capture, even when extra widths are configured.
+
+Capture starts with the largest admitted row count (`batch_size * width`)
+and works down across both fixed and dynamic plans so native scratch grows
+before smaller graphs bind it. Failure diagnostics retain deployment order.
+Changing batch size or switching between fixed and dynamic Beam schedules
+selects a compatible graph or eager execution. V2 retains existing graphs
+and captures new widths on demand up to the eight-width limit. Additional
+widths run eagerly. Only successful captures publish a registry entry, so
+eager fallback leaves no empty entries. Unused dynamic KV stage pools are
+pruned between sessions.
+
+An unsupported capture can fall back per `(batch_size, width)` shape after
+cleanup and a device-health check. The `fallback_shapes` field in
+`gr_graph_status()` reports per-shape startup refusals. Losing a graph
+recorded as successfully captured at startup is an error and does not silently
+recapture. Profiled prefix-length buckets have a separate
+[capture policy](../feature/cuda_decode_attention.md#decode-graphs-and-fallback).
 
 ## Resource lifetime
 

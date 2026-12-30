@@ -460,7 +460,7 @@ class GRConfig:
             )
         },
     )
-    """Additional exact NPU Decode input widths to capture at startup."""
+    """Extra Decode input widths for NPU and dynamic Beam on CUDA V2."""
 
     beam_sid_stage_vocab: bool = field(
         default=False,
@@ -482,7 +482,7 @@ class GRConfig:
             )
         },
     )
-    """Opt into CUDA stage-adapter and Decode graph reuse across batch sizes."""
+    """Cache CUDA stage adapters by batch size. V2 graphs have a separate lifetime."""
 
     constraint: ConstraintConfig | None = field(
         default=None,

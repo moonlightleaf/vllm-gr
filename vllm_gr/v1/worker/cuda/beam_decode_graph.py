@@ -69,9 +69,7 @@ class BeamDecodeGraph:
         while isinstance(runnable, CUDAGraphWrapper):
             runnable = runnable.unwrap()
         self.wrapper = _BeamDecodeModel(self, runnable)
-        self._registries: dict[BeamDecodeGraphSignature, dict[Any, Any]] = {
-            self.signature: self.wrapper.concrete_cudagraph_entries
-        }
+        self._registries: dict[BeamDecodeGraphSignature, dict[Any, Any]] = {}
         # The caller chooses whether this wrapper remains the native model
         # entry (V1) or is installed only for the capture window (V2).
         self.installed = False
@@ -94,7 +92,10 @@ class BeamDecodeGraph:
             batch_size, beam_width, batch_size * beam_width, prefix_bucket
         )
         self.signature = signature
-        self.wrapper.concrete_cudagraph_entries = self._registries.setdefault(signature, {})
+        # A miss can still fall back to eager. Publish the registry only
+        # after capture succeeds, alongside its storage binding.
+        entries = self._registries.get(signature)
+        self.wrapper.concrete_cudagraph_entries = entries if entries is not None else {}
         self.descriptor = BatchDescriptor(num_tokens=signature.num_model_rows, uniform=True)
         return self
 
@@ -108,6 +109,7 @@ class BeamDecodeGraph:
     def discard_selected(self) -> None:
         """Drop a capture whose fixed input addresses cannot be reused."""
         self.wrapper.concrete_cudagraph_entries.pop(self.descriptor, None)
+        self._registries.pop(self.signature, None)
         self._bindings.pop(self.signature, None)
         self.capture_inputs = self.capture_attention = None
         self.worker._beam_graph_keys = {signature.num_model_rows for signature in self._bindings}
@@ -197,6 +199,7 @@ class BeamDecodeGraph:
             stream.synchronize()
             if not self.ready:
                 raise RuntimeError("Beam Forward did not register its startup CUDA graph")
+            self._registries[self.signature] = self.wrapper.concrete_cudagraph_entries
             self._bindings[self.signature] = (
                 self.context,
                 self.capture_inputs,
