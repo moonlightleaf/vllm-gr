@@ -795,6 +795,36 @@ def test_final_decode_matches_general_path_and_packs_only_ids_and_scores(count):
 
 
 @pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("steps,include_parents", [(2, False), (3, True)])
+def test_final_ranking_reuses_scratch_across_tile_boundary(steps, include_parents):
+    width = 257
+    runner = _runtime(width=width, steps=steps, ignore=True)
+    initial = np.arange(width)[None]
+    runner.initialize_from_prefill(*_gpu(initial, -initial))
+    ids = np.arange(width**2).reshape(width, width)
+    candidates = _gpu(ids, -ids)
+    for _ in range(steps - 1):
+        runner.advance(*candidates)
+
+    binding = SimpleNamespace(state_row=0, item_index=0, session_id="s", native_request_id="r")
+    owner = SimpleNamespace(beam=runner, last_work=torch.Event(), copy_stream=torch.cuda.Stream())
+    owner.last_work.record()
+    params = BeamBatchParams(width, steps, 0.0, (), True)
+    options = BeamOutputOptions(width, False, True, include_parents)
+    output = GPUBeamFinalOutput(owner, binding, params, options)
+    full = materialize_beam_result(output.consume(owner)).output.items[0].sequences
+    assert len(full) == width
+    scratch = output._selection
+
+    # Returning one fewer result halves the local tile and increases the list count.
+    output.reset(owner, binding, params, BeamOutputOptions(256, False, True, include_parents))
+    reduced = materialize_beam_result(output.consume(owner)).output.items[0].sequences
+    assert output._selection is scratch
+    assert reduced == full[:256]
+
+
+@pytest.mark.l2
 def test_final_decode_rejects_mismatched_device_step():
     runner = _runtime(width=4, steps=3)
     runner.initialize_from_prefill(*_gpu([[1, 2, 3, 4]], [[0, -1, -2, -3]]))

@@ -18,6 +18,7 @@ from vllm_gr.ops.cuda import beam_state as beam_state_ops
 from vllm_gr.ops.cuda.beam_selection import (
     _hierarchical_topk_out,
     allocate_beam_selection_scratch,
+    beam_selection_scratch_slots,
 )
 from vllm_gr.ops.cuda.beam_state import FINISH_STOP
 from vllm_gr.v1.beam.batch_contracts import (
@@ -176,6 +177,18 @@ def _build_batch_result(
     )
 
 
+def _final_scratch_width(capacity: int, beam_width: int) -> int:
+    """Return the width that needs the most scratch across all result limits."""
+    # A smaller result can halve the tile size and double the number of lists.
+    # Within a tile size, slots increase with width. At power-of-two widths they
+    # never decrease, so compare the last such width with the requested maximum.
+    power_of_two = 1 << (beam_width.bit_length() - 1)
+    return max(
+        (beam_width, power_of_two),
+        key=lambda width: beam_selection_scratch_slots(1, capacity, width),
+    )
+
+
 class GPUBeamFinalOutput:
     """Rank and materialize final paths on GPU, then transfer one compact payload."""
 
@@ -213,7 +226,7 @@ class GPUBeamFinalOutput:
                 1,
                 1,
                 state.completed_capacity,
-                state.beam_width,
+                _final_scratch_width(state.completed_capacity, state.beam_width),
                 state.device,
             )
         self.host_numpy = self.host.numpy()
