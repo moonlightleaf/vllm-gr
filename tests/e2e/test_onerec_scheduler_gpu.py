@@ -140,8 +140,8 @@ class OneRecSchedulerWorkerExtension:
             GPUBeamStageRunner,
             "prepare_cpu",
             lambda owner, args, kwargs: {
-                "session_id": args[0].session_id,
-                "stage": args[0].stage_index,
+                "session_id": args[0].metadata.session_id,
+                "stage": args[0].metadata.stage_index,
                 "predecessor_gpu_pending": not owner.last_work.query(),
             },
         )
