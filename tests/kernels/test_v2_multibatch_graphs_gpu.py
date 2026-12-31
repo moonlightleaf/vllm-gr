@@ -429,6 +429,25 @@ def test_v2_dynamic_batch_and_schedule_switch_zero_recapture(
         assert owner.closed and not worker._beam_sessions
     assert sorted((s.batch_size, s.beam_width) for s in graph._bindings) == expected_shapes
 
+    # Dropping one batch must keep the width-2 binding for the others.
+    # The last schedule (4, 2, 1) uses it only on the second Decode.
+    graph.discard_geometry(4, 2)
+    context = worker._beam_context
+    pool = context._beam_width_pools[2][0]
+    before = replay.call_count
+    for name, replacement in (
+        ("unshared_key", pool.unshared_key.clone()),
+        ("unshared_value", pool.unshared_value.clone()),
+        ("unshared_value", pool.unshared_value.view(torch.int16)),  # Same address, different dtype.
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, name, replacement)
+            with pytest.raises(ValueError, match="resource addresses or layouts changed"):
+                get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+            assert replay.call_count == before
+            assert context.registry.num_active_sessions == 0
+            assert not worker._beam_sessions
+
 
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.gpu_test  # type: ignore[misc]

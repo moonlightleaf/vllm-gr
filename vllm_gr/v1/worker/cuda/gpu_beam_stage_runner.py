@@ -1552,9 +1552,8 @@ def get_stage_runner(
     ):
         raise ValueError("existing Beam context and workspace capacity are incompatible")
     # Check live storage before resetting state or allocating new sessions.
-    # The key covers every pool and shared buffer; validating the final slot
-    # also checks capacity for all contiguous request-major rows.
-    # Do this before reuse_adapter so rejection cannot leave partially reset state.
+    # The key covers the capacity-width pools and shared buffers. Checking the
+    # final slot validates capacity for all contiguous request-major rows.
     resource_key = BeamSearchRunner.validate_resources(
         context,
         workspace,
@@ -1571,6 +1570,8 @@ def get_stage_runner(
         and not resources_match
     ):
         raise ValueError("captured Beam resource addresses or layouts changed")
+    if has_live_graphs and hooks_type.uses_shared_worker_inputs and view.dynamic_beam_widths:
+        worker._beam_decode_graph.validate_stage_pools(context, view.dynamic_beam_widths[:-1])
     # The graph captures the adapter's fixed Forward and attention buffers,
     # not the request-local Beam state or its effective token budget.
     from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import (

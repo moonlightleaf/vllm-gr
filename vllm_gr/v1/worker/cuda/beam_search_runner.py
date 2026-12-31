@@ -37,6 +37,21 @@ except ImportError:
     _TensorGuards = None  # type: ignore[assignment,misc]
 
 
+def make_beam_tensor_guard(tensors: tuple[Any, ...]) -> Any:
+    """Build a batched layout check. Callers must check live addresses separately."""
+    if _TensorGuards is None or not all(type(t) is torch.Tensor for t in tensors):
+        return None
+    # Guard constructor signatures vary across PyTorch versions.
+    try:
+        return _TensorGuards(
+            *tensors,
+            dynamic_dims_sizes=[list(t.shape) for t in tensors],
+            dynamic_dims_strides=[list(t.stride()) for t in tensors],
+        )
+    except TypeError:
+        return None
+
+
 def _bound_resource_tensors(context: Any, workspace: BeamPostprocessWorkspace) -> tuple[Any, ...]:
     return (
         context.decision.sequence,
@@ -384,21 +399,14 @@ class BeamSearchRunner:
             kv_slot=kv_slot,
         )
         tensors = _live_resource_tensors(context, workspace)
-        if all(type(t) is torch.Tensor for t in tensors):
-            # Guard constructor signatures vary across PyTorch versions. An
-            # unsupported API leaves the full validator as the sole path.
-            try:
-                guard = _TensorGuards(
-                    *tensors,
-                    dynamic_dims_sizes=[list(t.shape) for t in tensors],
-                    dynamic_dims_strides=[list(t.stride()) for t in tensors],
-                )
-            except TypeError:
-                context._gr_resource_validation = None
-            else:
-                context._gr_resource_validation = _BeamResourceValidation(
-                    workspace, parameters, guard, tuple(t.data_ptr() for t in tensors), key
-                )
+        guard = make_beam_tensor_guard(tensors)
+        context._gr_resource_validation = (
+            _BeamResourceValidation(
+                workspace, parameters, guard, tuple(t.data_ptr() for t in tensors), key
+            )
+            if guard is not None
+            else None
+        )
         return key
 
     @staticmethod
