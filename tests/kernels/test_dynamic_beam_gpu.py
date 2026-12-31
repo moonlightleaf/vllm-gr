@@ -229,8 +229,9 @@ def test_dynamic_capacity_checked_before_rebinding(change):
 
 def _read_last_prompt_token(views, pages):
     last = views["prefix_lengths"].long() - 1
-    page = views["blocks"].index_select(0, last // 32).long()
-    return pages[page, last % 32]
+    block_size = pages.shape[1]
+    page = views["blocks"].index_select(0, last // block_size).long()
+    return pages[page, last % block_size]
 
 
 @pytest.mark.l2
@@ -240,44 +241,49 @@ def _read_last_prompt_token(views, pages):
 def test_decode_graph_replays_last_active_page(dynamic):
     from tests.kernels.beam_stage_test_utils import runtime
     from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import GPUDynamicBeam
-    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import V2InputBuffers
 
     gc.collect()
     owner = runtime()
-    owner.worker.model_config.max_model_len = 65
-    adapter = GPUDynamicBeam(owner) if dynamic else None
-    fixed = None if dynamic else V2InputBuffers(4, 65, 32, "cuda", max_batch=1)
-    pages = torch.arange(8 * 32, device="cuda").view(8, 32)
+    if dynamic:
+        owner.dynamic = GPUDynamicBeam(owner)
+    shared = owner.inputs
+    block_size = shared.block_size
+    pages = torch.arange(8 * block_size, device="cuda").view(8, block_size)
     graphs = {}
+    addresses = set()
     for width in (4, 2, 4) if dynamic else (4,):
-        if adapter is not None:
-            adapter.activate(width, 32)
-            inputs = owner.inputs
-        else:
-            inputs = fixed
         stage = metadata(1)
         if dynamic:
             stage = replace(
                 stage,
                 beam_params=msgspec.structs.replace(
-                    stage.beam_params, dynamic_beam_widths=(width, 2, 1)
+                    stage.beam_params, dynamic_beam_widths=(width, 2, 4)
                 ),
             )
-        for slot, prompt in enumerate((32, 33)):
-            entry = replace(stage, num_prompt_tokens=prompt, num_prompt_tokens_by_request=(prompt,))
-            prepared = inputs.prepare_cpu(entry, owner.bindings[0], block_ids=[[3, 7]], slot=slot)
-            views = inputs.upload(prepared)
+        # The last token moves from the end of block 3 to the start of block 7.
+        for slot, prompt in enumerate((2 * block_size, 2 * block_size + 1)):
+            entry = replace(
+                stage,
+                num_prompt_tokens=prompt,
+                num_prompt_tokens_by_request=(prompt,),
+                kv_blocks=((1, 3, 7),),
+            )
+            prepared = owner.prepare_cpu(entry, slot)
+            assert owner.inputs is shared
+            assert owner.input_ids.numel() == width
+            views = shared.upload(prepared)
+            addresses.add(views["blocks"].data_ptr())
             expected = _read_last_prompt_token(views, pages)
-            assert expected.item() == (3 * 32 + 31 if prompt == 32 else 7 * 32)
+            assert expected.item() == (4 * block_size - 1 if slot == 0 else 7 * block_size)
             if width not in graphs:
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     result = _read_last_prompt_token(views, pages)
-                graphs[width] = graph, result, views["blocks"].data_ptr()
-            graph, result, address = graphs[width]
-            assert views["blocks"].data_ptr() == address
+                graphs[width] = graph, result
+            graph, result = graphs[width]
             graph.replay()
             torch.testing.assert_close(result, expected)
+    assert len(addresses) == 1
 
 
 @pytest.mark.l2
