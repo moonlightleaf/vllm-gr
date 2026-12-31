@@ -281,10 +281,29 @@ def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCa
 
 
 @dataclass(frozen=True, slots=True)
-class _StagePoolBinding:
+class _TensorBinding:
     addresses: tuple[int, ...]
     layouts: tuple[Any, ...]
     guard: Any
+
+
+def _check_binding(
+    tensors: tuple[torch.Tensor, ...], bound: _TensorBinding | None
+) -> _TensorBinding:
+    addresses = tuple(map(torch.Tensor.data_ptr, tensors))
+    if not addresses or (bound is not None and addresses != bound.addresses):
+        raise ValueError("captured Beam resource addresses or layouts changed")
+    if bound is not None and bound.guard is not None and bound.guard.check(*tensors):
+        return bound
+    # A guard can miss for reasons unrelated to storage, such as dispatch mode.
+    layouts = tuple((t.shape, t.stride(), t.dtype, t.device) for t in tensors)
+    if bound is not None:
+        if layouts != bound.layouts:
+            raise ValueError("captured Beam resource addresses or layouts changed")
+        return bound
+    from vllm_gr.v1.worker.cuda.beam_search_runner import make_beam_tensor_guard
+
+    return _TensorBinding(addresses, layouts, make_beam_tensor_guard(tensors))
 
 
 class V2BeamDecodeGraph(BeamDecodeGraph):
@@ -294,8 +313,9 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
         super().__init__(worker, width)
         self.input_buffers: V2InputBuffers | None = None
         self.runtime: V2RuntimeState | None = None
+        self._input_key: _TensorBinding | None = None
         # All batches and prefix buckets of a width share one KV bank.
-        self._stage_pool_keys: dict[int, _StagePoolBinding] = {}
+        self._stage_pool_keys: dict[int, _TensorBinding] = {}
         # A retired graph must not keep the model's history allocation alive.
         workspace = getattr(worker, "_gr_onela_workspace", None)
         self._onela_ref = weakref.ref(workspace) if workspace is not None else None
@@ -318,33 +338,41 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
         if self.worker.model is not self.original_model and self.worker.model is not self.wrapper:
             raise RuntimeError("Beam graph model changed after capture")
 
-    def _check_stage_pool(self, context: Any, width: int) -> _StagePoolBinding:
+    def _check_stage_pool(self, context: Any, width: int) -> _TensorBinding:
         # A lookup through get_stage_pools would recreate a missing bank.
         pools = getattr(context, "_beam_width_pools", {}).get(width, ())
         tensors = tuple(t for pool in pools for t in (pool.unshared_key, pool.unshared_value))
         bound = self._stage_pool_keys.get(width)
-        addresses = tuple(map(torch.Tensor.data_ptr, tensors))
-        if not addresses or (bound is not None and addresses != bound.addresses):
-            raise ValueError("captured Beam resource addresses or layouts changed")
-        if bound is not None and bound.guard is not None and bound.guard.check(*tensors):
-            return bound
-        # A guard can miss for reasons unrelated to storage, such as dispatch mode.
-        layouts = tuple((t.shape, t.stride(), t.dtype, t.device) for t in tensors)
-        if bound is not None:
-            if layouts != bound.layouts:
-                raise ValueError("captured Beam resource addresses or layouts changed")
-            return bound
-        from vllm_gr.v1.worker.cuda.beam_search_runner import make_beam_tensor_guard
+        return _check_binding(tensors, bound)
 
-        return _StagePoolBinding(addresses, layouts, make_beam_tensor_guard(tensors))
+    def _check_shared_inputs(self, context: Any) -> _TensorBinding:
+        inputs = self.input_buffers
+        assert inputs is not None
+        # All shapes borrow the same storage. Attention metadata views share
+        # the packed device buffer, and the KV write reads the current step.
+        tensors = (
+            inputs.input_ids,
+            inputs.positions,
+            inputs.slots,
+            inputs.execution_mask,
+            inputs.device,
+            context.decode_step_buf,
+        )
+        return _check_binding(tensors, self._input_key)
 
-    def validate_stage_pools(self, context: Any, widths: tuple[int, ...]) -> None:
-        """Check only captured banks used by the incoming Decode steps."""
+    def validate_decode_storage(self, context: Any, widths: tuple[int, ...]) -> None:
+        """Check shared inputs and any captured sub-widths before allocating slots."""
+        self._check_context()
+        self._check_shared_inputs(context)
+        if not widths:
+            return
         for width in self._stage_pool_keys.keys() & widths:
             self._check_stage_pool(context, width)
 
     def discard_selected(self) -> None:
         super().discard_selected()
+        if not self._bindings:
+            self._input_key = None
         width = self.signature.beam_width
         if not any(sig.beam_width == width for sig in self._bindings):
             self._stage_pool_keys.pop(width, None)
@@ -352,6 +380,7 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
     def clear(self) -> None:
         super().clear()
         self._stage_pool_keys.clear()
+        self._input_key = None
 
     def capture(self, forward: Callable[[bool], Any], *, persistent_install: bool) -> None:
         if self.runtime is None:
@@ -361,10 +390,12 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
         # other shapes still borrow a previous generation, input set or model.
         self._check_runtime_binding()
         context = self.worker._beam_context
+        inputs = self._check_shared_inputs(context)
         width = self.signature.beam_width
         # The capacity-width pool is already checked by BeamSearchRunner.
         key = self._check_stage_pool(context, width) if width < context.max_beams else None
         super().capture(forward, persistent_install=persistent_install)
+        self._input_key = inputs
         if key is not None:
             self._stage_pool_keys[width] = key
 

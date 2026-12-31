@@ -1570,8 +1570,9 @@ def get_stage_runner(
         and not resources_match
     ):
         raise ValueError("captured Beam resource addresses or layouts changed")
-    if has_live_graphs and hooks_type.uses_shared_worker_inputs and view.dynamic_beam_widths:
-        worker._beam_decode_graph.validate_stage_pools(context, view.dynamic_beam_widths[:-1])
+    if has_live_graphs and hooks_type.uses_shared_worker_inputs:
+        widths = view.dynamic_beam_widths
+        worker._beam_decode_graph.validate_decode_storage(context, widths[:-1] if widths else ())
     # The graph captures the adapter's fixed Forward and attention buffers,
     # not the request-local Beam state or its effective token budget.
     from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import (

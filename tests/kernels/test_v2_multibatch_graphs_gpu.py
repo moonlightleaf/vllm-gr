@@ -435,15 +435,26 @@ def test_v2_dynamic_batch_and_schedule_switch_zero_recapture(
     context = worker._beam_context
     pool = context._beam_width_pools[2][0]
     before = replay.call_count
-    for name, replacement in (
-        ("unshared_key", pool.unshared_key.clone()),
-        ("unshared_value", pool.unshared_value.clone()),
-        ("unshared_value", pool.unshared_value.view(torch.int16)),  # Same address, different dtype.
+    for target, name, replacement in (
+        (pool, "unshared_key", pool.unshared_key.clone()),
+        (pool, "unshared_value", pool.unshared_value.clone()),
+        (pool, "unshared_value", pool.unshared_value.view(torch.int16)),
+        (buffers, "input_ids", buffers.input_ids.clone()),
+        (buffers, "input_ids", buffers.input_ids.view(torch.float32)),  # Same address, new dtype.
+        (buffers, "positions", buffers.positions.clone()),
+        (buffers, "positions", buffers.positions.view(-1, 4)),
+        (buffers, "slots", buffers.slots.clone()),
+        (buffers, "execution_mask", buffers.execution_mask.clone()),
+        (buffers, "device", buffers.device.clone()),
+        (context, "decode_step_buf", context.decode_step_buf.clone()),
     ):
         with monkeypatch.context() as patch:
-            patch.setattr(pool, name, replacement)
-            with pytest.raises(ValueError, match="resource addresses or layouts changed"):
-                get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+            patch.setattr(target, name, replacement)
+            # Fixed schedules share the inputs but do not use the width-2 pool.
+            requests = (scheduled,) if target is pool else (scheduled, dispatch(metadata()))
+            for request in requests:
+                with pytest.raises(ValueError, match="resource addresses or layouts changed"):
+                    get_stage_runner(worker, request, hooks_type=CudaStageHooksV2)
             assert replay.call_count == before
             assert context.registry.num_active_sessions == 0
             assert not worker._beam_sessions

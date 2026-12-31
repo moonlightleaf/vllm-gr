@@ -1267,7 +1267,7 @@ def test_get_stage_runner_rejects_kv_replacement_with_live_graphs_after_eager_fa
     worker, context, workspace = _stage_runner_harness(monkeypatch, cfg, max_width=10)
     worker._beam_decode_graph = SimpleNamespace(
         _bindings={BeamDecodeGraphSignature(1, width, width): () for width in range(3, 11)},
-        validate_stage_pools=Mock(),
+        validate_decode_storage=Mock(),
     )
 
     def make_scheduled(widths: tuple[int, ...] | None) -> SimpleNamespace:
@@ -1292,7 +1292,7 @@ def test_get_stage_runner_rejects_kv_replacement_with_live_graphs_after_eager_fa
     adapter = runner_mod.get_stage_runner(
         worker, make_scheduled((10, 2, 1)), hooks_type=CudaStageHooksV2
     )
-    worker._beam_decode_graph.validate_stage_pools.assert_called_once_with(context, (10, 2))
+    worker._beam_decode_graph.validate_decode_storage.assert_called_once_with(context, (10, 2))
     adapter.graph = None
     adapter.closed = True
     context._gr_execution_owner = None
