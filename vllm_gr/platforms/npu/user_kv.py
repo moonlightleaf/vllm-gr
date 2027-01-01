@@ -12,14 +12,19 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.executor.abstract import Executor
 
+    from vllm_gr.v1.beam.batch_contracts import BeamBatchParams
+
 
 @dataclass(frozen=True, slots=True)
-class AscendUserKVGraphPolicy:
+class AscendUserKVAdmissionPolicy:
     prefill_bounds: Mapping[int, int]
     decode_widths: frozenset[int]
 
-    def validate_decode_width(self, width: int) -> None:
-        if width not in self.decode_widths:
+    def validate_beam_params(self, params: BeamBatchParams) -> None:
+        widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
+        if any(width != params.beam_width for width in widths):
+            raise ValueError("user_kv requires fixed Beam width")
+        if params.beam_width not in self.decode_widths:
             raise ValueError("user_kv requires a captured xllm Beam FULL width for B=1")
 
     def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None:
@@ -38,7 +43,7 @@ def validate_ascend_user_kv_startup(config: VllmConfig) -> None:
         raise ValueError("gr.user_kv requires a single Ascend rank (world_size=1)")
 
 
-def load_ascend_user_kv_graph_policy(executor: Executor) -> AscendUserKVGraphPolicy:
+def load_ascend_user_kv_admission_policy(executor: Executor) -> AscendUserKVAdmissionPolicy:
     reports = executor.collective_rpc("get_gr_beam_graph_runtime_stats")
     if not isinstance(reports, (list, tuple)) or len(reports) != 1:
         raise ValueError("gr.user_kv requires exactly one Ascend Worker graph report")
@@ -66,4 +71,4 @@ def load_ascend_user_kv_graph_policy(executor: Executor) -> AscendUserKVGraphPol
         raise ValueError(invalid_report)
     if not bounds or not widths:
         raise ValueError("gr.user_kv requires B=1 TND Prefill and xllm Beam FULL captures")
-    return AscendUserKVGraphPolicy(bounds, widths)
+    return AscendUserKVAdmissionPolicy(bounds, widths)

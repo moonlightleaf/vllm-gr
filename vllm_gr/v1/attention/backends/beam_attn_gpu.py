@@ -30,7 +30,7 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
     resolve_beam_pool,
 )
 from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadata
-from vllm_gr.v1.beam.attention_pool import write_eager_step
+from vllm_gr.v1.beam.attention_pool import BeamAttentionPool, write_eager_step
 from vllm_gr.v1.forward_context import in_fresh_prefill_capture
 
 logger = init_logger(__name__)
@@ -104,21 +104,27 @@ class GPUBeamAttentionBatch:
         if not 1 <= self.request_width <= self.context.max_beams:
             raise RuntimeError("GPU Beam batch requires the configured exact Beam width")
 
-        self.pools = []
         from vllm_gr.v1.beam.dynamic_width import get_stage_pools
 
-        for source in get_stage_pools(self.context, self.request_width):
+        # Capture validates the bank before its first forward. Replay uses
+        # those addresses directly and needs no per-layer Python views.
+        self._stage_pools = get_stage_pools(self.context, self.request_width)
+
+    @functools.cached_property
+    def pools(self) -> list[BeamAttentionPool]:
+        pools = []
+        for source in self._stage_pools:
             pool = copy(source)
-            storage_rows = self.batch_size * self.request_width
             pool.max_batch = 1
-            pool.max_beams = storage_rows
+            pool.max_beams = self.beam_width
             pool.unshared_key = source.unshared_key[: self.batch_size].reshape(
-                1, storage_rows, *source.unshared_key.shape[2:]
+                1, self.beam_width, *source.unshared_key.shape[2:]
             )
             pool.unshared_value = source.unshared_value[: self.batch_size].reshape(
-                1, storage_rows, *source.unshared_value.shape[2:]
+                1, self.beam_width, *source.unshared_value.shape[2:]
             )
-            self.pools.append(pool)
+            pools.append(pool)
+        return pools
 
     def matches(self, sessions: tuple[Any, ...], width: int) -> bool:
         """Only reuse pool views within the same, still aligned session batch."""

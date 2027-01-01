@@ -492,7 +492,7 @@ def test_piecewise_decode_positions_fit_short_context(
 
 
 def test_prefill_capacity_is_batched_but_user_kv_is_single_request(graph_module: Any) -> None:
-    from vllm_gr.platforms.npu.user_kv import load_ascend_user_kv_graph_policy
+    from vllm_gr.platforms.npu.user_kv import load_ascend_user_kv_admission_policy
 
     manager = _multi_batch_graph_manager(
         graph_module,
@@ -514,7 +514,9 @@ def test_prefill_capacity_is_batched_but_user_kv_is_single_request(graph_module:
     manager.decode[(1, 4)] = SimpleNamespace(ready=True)
     report = manager.status()
     assert report["gr_prefill_captures"] == [(512, 1), (512, 4), (2048, 1), (2048, 4), (4096, 4)]
-    policy = load_ascend_user_kv_graph_policy(SimpleNamespace(collective_rpc=lambda _: [report]))
+    policy = load_ascend_user_kv_admission_policy(
+        SimpleNamespace(collective_rpc=lambda _: [report])
+    )
     policy.validate_prefill(512, 2048)
     with pytest.raises(ValueError, match="exact TND"):
         policy.validate_prefill(4096, 4096)

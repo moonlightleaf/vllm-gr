@@ -46,6 +46,30 @@ def test_admission_rejects_later_candidate_width_beyond_backend_capacity(per_par
 
 @pytest.mark.l2
 @pytest.mark.gpu_test
+def test_dynamic_candidates_reuse_workspace_across_k_changes():
+    from tests.kernels.beam_stage_test_utils import runtime
+    from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import GPUDynamicBeam
+
+    owner = runtime(candidate_width=2)
+    dynamic = GPUDynamicBeam(owner)
+    workspace = (owner.tokens, owner.scores, owner.valid)
+    overflow = None
+    for rows, k in ((4, 2), (4, 3), (4, 4), (2, 3), (4, 3), (4, 4)):
+        dynamic.reset()
+        candidates = dynamic.candidate_buffers(rows, k)
+        for tensor, base in zip(candidates, workspace, strict=True):
+            assert tensor.shape == (rows, k) and tensor.is_contiguous()
+            assert tensor.dtype == base.dtype
+        if rows * k <= owner.tokens.numel():
+            assert all(t.data_ptr() == b.data_ptr() for t, b in zip(candidates, workspace))
+        elif overflow is None or rows * k > overflow[0].numel():
+            overflow = candidates
+        else:
+            assert all(t.data_ptr() == b.data_ptr() for t, b in zip(candidates, overflow))
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
 @pytest.mark.parametrize("count", [0, 2])
 def test_dynamic_rejects_nonuniform_groups_before_allocating(count):
     from tests.kernels.beam_stage_test_utils import runtime
@@ -201,6 +225,98 @@ def test_dynamic_stage_execution_and_reuse(
         )
         assert not worker._beam_sessions
         assert owner.beam.session.context.registry.num_active_sessions == 0
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("publish_parents", [False, True])
+@torch.inference_mode()
+def test_dynamic_parent_publication_follows_rebound_state(publish_parents):
+    from vllm_gr.ops.cuda.onela_ancestry import resolve_onela_parents
+    from vllm_gr.v1.beam.dynamic_width import get_stage_pools
+    from vllm_gr.v1.worker.cuda.gr_inputs import ERROR_DISPATCH_STATE
+
+    worker = admission_worker(max_rows=8)
+
+    def run(stop_token_ids):
+        m = metadata()
+        m = replace(
+            m,
+            request_ids=(m.session_id, "session-0:1"),
+            num_prompt_tokens=14,
+            num_prompt_tokens_by_request=(7, 7),
+            beam_params=msgspec.structs.replace(
+                m.beam_params,
+                dynamic_beam_widths=(2, 3, 4),
+                per_parent_beam_widths=(2, 2, 2),
+                stop_token_ids=stop_token_ids,
+                ignore_stop_tokens=True,
+            ),
+        )
+        scheduled = dispatch(m)
+        scheduled.num_scheduled_tokens = dict.fromkeys(m.request_ids, 7)
+        owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+        dynamic = owner.dynamic
+        assert dynamic is not None
+        state, context = owner.beam.state, owner.beam.session.context
+        parents = state.history_parent_ids.fill_(-9)
+        expected = parents.clone()
+        written = state.active_mask.new_empty(2, 4)
+        paths, progress = parents.new_empty(2, 4, 1), parents.new_empty(2)
+
+        def advance(view, ids, scores, last=False):
+            tokens = parents.new_tensor(ids)
+            local = state.beam_scores.new_tensor(scores)
+            candidates = (tokens, local, torch.ones_like(tokens, dtype=torch.bool))
+            dynamic.advance(view, candidates, last, publish_parents=publish_parents)
+            assert torch.equal(parents, expected)
+            if publish_parents and not last:
+                active = state.active_mask[:2, : view.output_width].contiguous()
+                resolve_onela_parents(
+                    parents[:2],
+                    active,
+                    written,
+                    paths,
+                    state.error_code[:2],
+                    view.stage_index,
+                    ERROR_DISPATCH_STATE,
+                    progress=progress,
+                )
+                assert not state.error_code[:2].any()
+
+        prefill = owner.beam.layout
+        advance(prefill, [[1, 2], [3, 4]], [[-1, -2], [-1, -3]])
+        source = get_stage_pools(context, 2)[0]
+        source.unshared_key[:2, :, 0, 0, 0].copy_(state.input_ids[:2, :2])
+        source.unshared_value[:2, :, 0, 0, 0].copy_(-state.input_ids[:2, :2])
+
+        # Cumulative scores [-4, -9, -3, -5] and [-3, -5, -4, -7] are grouped
+        # by local parent. The second request's flat indices would be [2, 2, 3].
+        local_ids = parents.new_tensor([[0, 1, 1], [0, 0, 1]])
+        if publish_parents:
+            expected[:2, 1, :3] = local_ids
+        decode = replace(prefill, kind="decode", stage_index=1, decode_step=0)
+        advance(decode, [[1, 2]] * 4, [[-3, -8], [-1, -3], [-2, -4], [-1, -4]])
+        target = get_stage_pools(context, 3)[0]
+        assert target.unshared_key[:2, :, 0, 0, 0].tolist() == [[1, 2, 2], [3, 3, 4]]
+        assert target.unshared_value[:2, :, 0, 0, 0].tolist() == [[-1, -2, -2], [-3, -3, -4]]
+        if publish_parents:
+            assert torch.equal(paths[:, :3, 0], local_ids)
+
+        last = replace(decode, stage_index=2, decode_step=1)
+        advance(last, [[1, 2]] * 6, [[-1, -6]] * 6, last=True)
+        done = torch.Event()
+        done.record()
+        owner.release(owner.binding, consumer_done=done)
+        return owner, dynamic, parents
+
+    # Changing the ignored stop IDs rebuilds the Beam state on the same adapter.
+    owner, dynamic, retired = run(())
+    retired.fill_(-7)
+    rebound, reused, current = run((2,))
+    assert rebound is owner and reused is dynamic
+    assert current.data_ptr() != retired.data_ptr()
+    assert retired.eq(-7).all()
 
 
 @pytest.mark.l2

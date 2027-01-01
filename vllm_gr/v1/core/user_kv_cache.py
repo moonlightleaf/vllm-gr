@@ -21,27 +21,18 @@ if TYPE_CHECKING:
     from vllm.v1.engine import EngineCoreRequest
 
     from vllm_gr.config.models import UserKVConfig
+    from vllm_gr.v1.beam.batch_contracts import BeamBatchParams
     from vllm_gr.v1.core.prefill_planner import PrefillPlan
 
 _UserKey = tuple[str, str | None, str]
 
 
-class UserKVGraphPolicy(Protocol):
-    """Validate the execution shapes available to a managed request."""
+class UserKVAdmissionPolicy(Protocol):
+    """Validate a managed request before registration and its actual Prefill shape."""
 
-    def validate_decode_width(self, width: int) -> None: ...
+    def validate_beam_params(self, params: BeamBatchParams) -> None: ...
 
     def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None: ...
-
-
-class EagerUserKVPolicy:
-    """Eager execution has no captured shapes to match."""
-
-    def validate_decode_width(self, width: int) -> None:
-        pass
-
-    def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None:
-        pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +87,7 @@ class UserKVCache:
         manager: KVCacheManager,
         config: UserKVConfig,
         block_size: int,
-        graph_policy: UserKVGraphPolicy,
+        admission_policy: UserKVAdmissionPolicy,
         layout: HistoryLayout | None = None,
     ) -> None:
         assert config.namespace is not None and config.max_users and config.max_blocks
@@ -105,13 +96,13 @@ class UserKVCache:
         self.max_users = config.max_users
         self.max_blocks = config.max_blocks
         self.block_size = block_size
-        self.graph_policy = graph_policy
+        self.admission_policy = admission_policy
         self.layout = layout or HistoryLayout(0, (), block_size)
         self.epoch = 0
         self._entries: OrderedDict[_UserKey, _History] = OrderedDict()
         self._resident_blocks = 0
 
-    def admit(self, request: EngineCoreRequest, data: object, width: int) -> UserKVSessionState:
+    def admit(self, request: EngineCoreRequest, data: object) -> UserKVSessionState:
         ref = UserKVRef.from_wire(data)
         tokens = request.prompt_token_ids
         if tokens is None or ref.history_length > len(tokens):
@@ -129,7 +120,6 @@ class UserKVCache:
                     "user_kv populate requires a complete history page or state checkpoint "
                     "within its budget"
                 )
-        self.graph_policy.validate_decode_width(width)
         state = UserKVSessionState(ref, (self.namespace, request.cache_salt, ref.uid), saved)
         self._matching_history(state)
         return state
@@ -159,7 +149,7 @@ class UserKVCache:
         )
         computed = self._reusable_tokens(source, prompt_length) if source else 0
         query = prompt_length - computed
-        self.graph_policy.validate_prefill(query, prompt_length)
+        self.admission_policy.validate_prefill(query, prompt_length)
         state.epoch = self.epoch
         state.source = source if computed else None
         state.computed_tokens = computed
@@ -259,7 +249,7 @@ class UserKVCache:
             return False
         if not self.can_reclaim_source(state):
             raise ValueError("user_kv cannot safely reclaim its history for a cold Prefill retry")
-        self.graph_policy.validate_prefill(prompt_length, prompt_length)
+        self.admission_policy.validate_prefill(prompt_length, prompt_length)
         self._remove(state.key)
         state.source = None
         state.computed_tokens = 0

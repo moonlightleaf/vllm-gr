@@ -587,11 +587,8 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
             cache = get_user_kv_cache(scheduler)
             if cache is None or len(request.items) != 1:
                 raise GRAdmissionError("user_kv requires opt-in at startup and B=1")
-            params = request.beam_params
-            widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
-            if any(width != params.beam_width for width in widths):
-                raise GRAdmissionError("user_kv requires fixed Beam width")
-            user_kv = cache.admit(item.request, extra[USER_KV_EXTRA_ARG], params.beam_width)
+            cache.admission_policy.validate_beam_params(request.beam_params)
+            user_kv = cache.admit(item.request, extra[USER_KV_EXTRA_ARG])
     except ValueError as error:
         raise GRAdmissionError(str(error)) from error
     session_id = request.batch_id

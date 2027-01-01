@@ -20,6 +20,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 from vllm_gr.config import resolve_candidate_width
+from vllm_gr.config.beam_widths import uses_dynamic_beam
 from vllm_gr.config.models import (
     CONSTRAINT_TABLE_MAX_DECODE_STEPS,
     ConstraintMode,
@@ -32,6 +33,7 @@ from vllm_gr.constraints.versioned_table import (
     VersionedConstraintTable,
     current_backend,
 )
+from vllm_gr.ops.cuda.beam_state import update_batch_control
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     FLASH_WIDE_MIN_ROWS,
     LOCAL_TILE_SIZE,
@@ -114,11 +116,6 @@ def _uniform_kv_group(worker: Any) -> Any:
     if len(groups) != 1:
         raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
     return groups[0]
-
-
-def _batch_finished(is_finished: torch.Tensor, error_code: torch.Tensor) -> torch.Tensor:
-    """Finish a logical batch only when all members finish or any member errors."""
-    return is_finished.all() | (error_code != 0).any()
 
 
 @dataclass(frozen=True)
@@ -743,8 +740,10 @@ class GPUBeamStageRunner:
         self.pending = execution, slot
         self.previous = stages[0]
         torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
-        self.device_control[slot, 0, :1].copy_(
-            self.beam.state.num_generated_tokens[: len(self.bindings)].amax().reshape(1)
+        torch.amax(
+            self.beam.state.num_generated_tokens[: len(self.bindings)],
+            dim=0,
+            out=self.device_control[slot, 0, 0],
         )
         return execution
 
@@ -758,7 +757,9 @@ class GPUBeamStageRunner:
         from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
 
         if scheduler_output is None:
-            active = self.execution_mask.view(len(m.request_ids), m.beam_params.beam_width)
+            # Startup binds the synthetic Prefill before activating its Decode inputs.
+            batch, width = len(m.request_ids), self.beam.layout.output_width
+            active = self.execution_mask[: batch * width].view(batch, width)
             self.onela = OneLABatch.for_capture(self.worker, active)
         else:
             self.onela = OneLABatch.from_prefill(self.worker, scheduler_output, m)
@@ -772,15 +773,16 @@ class GPUBeamStageRunner:
             # Startup capture has no admitted dispatch.
             m, view = stage, BeamBatchExecutionView.from_stage_metadata(stage)
         worker = self.worker
-        if getattr(worker, "_gr_beam_kv_cache_mapping", None) is not None and (
-            self.onela is None or m.kv_blocks is None
-        ):
+        mapping = getattr(worker, "_gr_beam_kv_cache_mapping", None)
+        if mapping is not None and (self.onela is None or m.kv_blocks is None):
             raise RuntimeError("Hybrid Decode requires Prefill state and full-attention blocks")
         if self.dynamic is not None:
             self.hooks.activate_dynamic_width(
                 self,
                 view.input_width,
-                _uniform_kv_group(worker).block_size,
+                mapping.full_attention_block_size
+                if mapping is not None
+                else _uniform_kv_group(worker).block_size,
             )
         if self.inputs is None:
             self.inputs = GRInputBuffers(
@@ -1170,23 +1172,22 @@ class GPUBeamStageRunner:
                         )
                 candidate_batch = BeamCandidateBatch(layout, *candidates)
                 if self.dynamic is not None:
-                    self.dynamic.advance(layout, candidates, m.is_last_stage)
+                    self.dynamic.advance(
+                        layout, candidates, m.is_last_stage, publish_parents=self.onela is not None
+                    )
                 elif m.kind is GRStageKind.PREFILL:
                     self.beam.initialize_from_prefill(candidate_batch)
                 else:
                     self.beam.advance(candidate_batch)
-            state_rows = slice(0, len(self.bindings))
+            state = self.beam.state
             control = self.device_control[slot, 0]
-            control[:1].copy_(
-                self.beam.state.num_generated_tokens[state_rows].amax().reshape(1) - control[:1]
+            update_batch_control(
+                state.num_generated_tokens,
+                state.is_finished,
+                state.error_code,
+                control,
+                len(self.bindings),
             )
-            control[1:2].copy_(
-                _batch_finished(
-                    self.beam.state.is_finished[state_rows],
-                    self.beam.state.error_code[state_rows],
-                ).reshape(1)
-            )
-            control[2:3].copy_(self.beam.state.error_code[state_rows].amax().reshape(1))
             # The fixed-length terminal stage returns one packed payload whose
             # header replaces the separate per-stage control D2H.
             if m.is_last_stage:
@@ -1476,10 +1477,8 @@ def get_stage_runner(
                 and m.beam_params.max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS
             )
             or m.kind is not GRStageKind.PREFILL
-            or m.beam_params.dynamic_beam_widths is not None
-            or m.beam_params.per_parent_beam_widths is not None
         ):
-            raise ValueError("Hybrid GR requires fixed-width execution")
+            raise ValueError("Hybrid Beam requires Prefill with matching constraint settings")
     else:
         groups = worker.kv_cache_config.kv_cache_groups
         if len(groups) != 1:
@@ -1578,10 +1577,11 @@ def get_stage_runner(
     from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import (
         GPUDynamicBeam,
         discard_dynamic_graphs,
-        uses_dynamic_beam,
     )
 
-    dynamic_requested = uses_dynamic_beam(m.beam_params)
+    dynamic_requested = uses_dynamic_beam(
+        view.beam_width, view.dynamic_beam_widths, view.per_parent_beam_widths
+    )
     # Captures refer to an adapter's input/attention buffers. Keep one drained
     # adapter per B instead of replacing those addresses on every B transition.
     # A new schedule or resource binding invalidates the whole bounded cache.

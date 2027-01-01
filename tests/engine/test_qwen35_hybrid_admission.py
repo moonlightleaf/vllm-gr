@@ -230,25 +230,25 @@ def test_reject_unsupported_deployment(
         validate_gr_execution_config(config)
 
 
-def test_reject_hybrid_decode_candidate_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = _config(
-        monkeypatch,
-        deployment={"max_decode_steps": 3, "beam_width": [4, 4, 4], "candidate_width": [4, 8, 8]},
+@pytest.mark.parametrize("steps", [1, 3])  # type: ignore[misc]
+def test_hybrid_requires_deployment_widths(monkeypatch: pytest.MonkeyPatch, steps: int) -> None:
+    deployment: dict[str, object] = dict(
+        beam_max_width=4, beam_width=None, candidate_width=None, max_decode_steps=steps
     )
+    config = _config(monkeypatch, deployment=deployment)
     with pytest.raises(ValueError, match="candidate_width"):
         validate_gr_execution_config(config)
 
 
-def test_hybrid_table_requires_fixed_three_step_search(monkeypatch: pytest.MonkeyPatch) -> None:
-    table = fixed_beam_mapping("/tmp/table.safetensors")["gr"]["constraint_table"]
-    deployment = dict(
-        beam_batch_sizes=[1, 2],
-        max_decode_steps=3,
-        beam_width=[4] * 3,
-        candidate_width=[4] * 3,
-        constraint_mode="table",
-        constraint_table={**table, "backend": "cuda"},
-    )
+def _table_deployment(capacity: int) -> dict[str, Any]:
+    deployment: dict[str, Any] = fixed_beam_mapping("/tmp/table.safetensors")["gr"]
+    deployment.update(beam_batch_sizes=[1, 2], beam_width=[4] * 3, candidate_width=[4] * 3)
+    deployment["constraint_table"].update(backend="cuda", max_top_k=capacity)
+    return deployment
+
+
+def test_hybrid_table_requires_three_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    deployment = _table_deployment(4)
     config = _config(monkeypatch, deployment=deployment)
     validate_gr_execution_config(config)
     for make_request in (make_batch_request, make_multi_batch_request):
@@ -259,10 +259,35 @@ def test_hybrid_table_requires_fixed_three_step_search(monkeypatch: pytest.Monke
         validate_gr_execution_config(
             _config(monkeypatch, deployment={**deployment, "max_decode_steps": 8})
         )
-    with pytest.raises(ValueError, match="candidate_width"):
-        validate_gr_execution_config(
-            _config(monkeypatch, deployment={**deployment, "beam_width": [4, 8, 4]})
-        )
+    validate_gr_execution_config(
+        _config(monkeypatch, deployment={**deployment, "beam_width": [4, 8, 4]})
+    )
+
+
+@pytest.mark.parametrize("capacity", [4, 8])  # type: ignore[misc]
+def test_hybrid_table_checks_declared_k_before_scheduling(
+    monkeypatch: pytest.MonkeyPatch, capacity: int
+) -> None:
+    from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
+    from vllm_gr.entrypoints.beam_search.input_processor import _validate_request
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+    from vllm_gr.v1.engine.core import _validate_gr_submission
+
+    config = _config(monkeypatch, deployment=_table_deployment(capacity))
+    core = SimpleNamespace(vllm_config=config, scheduler=SimpleNamespace(gr_trie_count=1))
+    batch = make_multi_batch_request()
+    # The second stage samples only four columns, but the declared K is eight.
+    params = replace(batch.beam_params, per_parent_beam_widths=(4, 8, 1))
+    request = replace(batch, beam_params=params)
+    if capacity == 4:
+        error = "candidate_width=8.*max_top_k=4"
+        with pytest.raises(BeamSearchRequestError, match=error):
+            _validate_request(request, config)
+        with pytest.raises(GRAdmissionError, match=error):
+            _validate_gr_submission(core, request)
+        request = replace(batch, beam_params=replace(params, per_parent_beam_widths=(4, 4, 1)))
+    _validate_request(request, config)
+    _validate_gr_submission(core, request)
 
 
 def test_reject_mismatched_moe_architecture(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -355,11 +380,9 @@ def test_old_snapshot_only_works_for_uniform_models(monkeypatch: pytest.MonkeyPa
         (1, {"per_parent_beam_widths": (4,)}),
         (1, {"candidate_width": 8}),
         (1, {"beam_width": 8}),
-        (3, {"dynamic_beam_widths": (4, 2, 2)}),
-        (3, {"dynamic_beam_widths": (4, 4, 4)}),
-        (3, {"per_parent_beam_widths": (4, 4, 4)}),
         (3, {"candidate_width": 8}),
         (3, {"beam_width": 8}),
+        (3, {"candidate_width": 8, "per_parent_beam_widths": (4, 2, 1)}),
     ],
 )
 def test_hybrid_checks_actual_search_width(
@@ -371,10 +394,41 @@ def test_hybrid_checks_actual_search_width(
         request, output_options=replace(request.output_options, num_return_sequences=2)
     )
     validate_gr_request(request, config=config)
-    with pytest.raises(ValueError, match="fixed beam_width"):
+    with pytest.raises(ValueError, match="beam_width|candidate_width"):
         validate_gr_request(
             replace(request, beam_params=replace(request.beam_params, **overrides)), config=config
         )
+
+
+def test_hybrid_core_candidate_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
+    batch = make_batch_request()
+
+    def check(config: SimpleNamespace, **fields: Any) -> None:
+        params = replace(batch.beam_params, **fields)
+        validate_gr_request(replace(batch, beam_params=params), config=config)
+
+    # Direct Core requests do not inherit schedules. Omitting K samples 16
+    # columns, but the configured K alone cannot fill 16 Prefill winners.
+    growing = dict(max_decode_steps=3, beam_width=[4, 16, 8], candidate_width=[4] * 3)
+    config = _config(monkeypatch, deployment=growing)
+    validate_gr_execution_config(config)
+    with pytest.raises(ValueError, match="candidate_width=4"):
+        check(config, beam_width=16)
+    with pytest.raises(ValueError, match="Prefill"):
+        check(config, beam_width=16, candidate_width=4)
+    check(config, beam_width=16, dynamic_beam_widths=(4, 4, 4))
+
+    # A schedule equal to capacity also uses the fixed candidate buffers.
+    fixed = dict(max_decode_steps=3, beam_width=[4] * 3, candidate_width=[4, 8, 8])
+    config = _config(monkeypatch, deployment=fixed)
+    validate_gr_execution_config(config)
+    for widths in (None, (4, 4, 4)):
+        with pytest.raises(ValueError, match="candidate_width=8"):
+            check(config, dynamic_beam_widths=widths)
+        check(config, dynamic_beam_widths=widths, candidate_width=8)
+        # Explicit per-parent K uses dynamic buffers even at constant capacity.
+        for per_parent in ((4, 4, 4), (4, 1, 4)):
+            check(config, dynamic_beam_widths=widths, per_parent_beam_widths=per_parent)
 
 
 @pytest.mark.parametrize("max_steps", [1, 3])  # type: ignore[misc]
@@ -428,6 +482,21 @@ def _user_kv_config(
     )
     config.cache_config.enable_prefix_caching = True
     return config
+
+
+def test_hybrid_user_kv_accepts_dynamic_widths(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _user_kv_config(
+        monkeypatch, deployment={"beam_width": [4, 2, 4], "candidate_width": [4, 1, 2]}
+    )
+    validate_user_kv_startup(config, CudaGRPlatform())
+    request = make_batch_request()
+    sampling = request.items[0].request.sampling_params
+    assert sampling is not None
+    sampling.extra_args = {"user_kv": {}}
+    params = replace(
+        request.beam_params, dynamic_beam_widths=(4, 2, 4), per_parent_beam_widths=(4, 1, 2)
+    )
+    validate_gr_request(replace(request, beam_params=params), config=config)
 
 
 def test_hybrid_user_kv_requires_batch_invariant_kernels(monkeypatch: pytest.MonkeyPatch) -> None:

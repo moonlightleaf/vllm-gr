@@ -17,7 +17,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from tests.helpers.beam_requests import make_batch_request
 from vllm_gr.config.models import UserKVConfig
 from vllm_gr.user_kv import UserKVRef, history_token_digest
-from vllm_gr.v1.core.user_kv_cache import UserKVCache, UserKVGraphPolicy
+from vllm_gr.v1.core.user_kv_cache import UserKVAdmissionPolicy, UserKVCache
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -42,7 +42,7 @@ def directory() -> tuple[UserKVCache, SimpleNamespace]:
         cast(KVCacheManager, manager),
         UserKVConfig(True, "test", 1, 1),
         2,
-        Mock(spec=UserKVGraphPolicy),
+        Mock(spec=UserKVAdmissionPolicy),
     )
     return cache, manager
 
@@ -55,7 +55,7 @@ def _stage_history(
     blocks: list[KVCacheBlock],
 ) -> UserKVSessionState:
     manager.live_blocks = KVCacheBlocks((blocks,))
-    state = cache.admit(request, ref.to_wire(), 4)
+    state = cache.admit(request, ref.to_wire())
     assert request.prompt_token_ids is not None
     cache.plan_prefill(state, len(request.prompt_token_ids))
     cache.stage(state, request.request_id, tuple(block.block_id for block in blocks))
@@ -72,7 +72,7 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
     digest = history_token_digest([1, 2, 3])
     bad = UserKVRef("a", "v1", 3, "0" * 64, "populate")
     with pytest.raises(ValueError, match="history_digest"):
-        cache.admit(request, bad.to_wire(), 4)
+        cache.admit(request, bad.to_wire())
 
     populate = UserKVRef("a", "v1", 3, digest, "populate")
     state = _stage_history(cache, manager, request, populate, [history, tail])
@@ -80,7 +80,7 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
     assert state.pending is None
     assert (history.ref_cnt, tail.ref_cnt) == (1, 1)
     reuse = UserKVRef("a", "v1", 3, digest, "reuse")
-    query = cache.admit(request, reuse.to_wire(), 4)
+    query = cache.admit(request, reuse.to_wire())
     cache.plan_prefill(query, 3)
     assert cache.computed_blocks(query) == (manager.empty_kv_cache_blocks, 0, 0)
 
@@ -96,7 +96,7 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
     different_tail = msgspec.structs.replace(request, prompt_token_ids=[1, 2, 4])
     changed = UserKVRef("a", "v1", 3, history_token_digest([1, 2, 4]), "reuse")
     with pytest.raises(ValueError, match="without a new history_version"):
-        cache.admit(different_tail, changed.to_wire(), 4)
+        cache.admit(different_tail, changed.to_wire())
 
 
 def test_user_kv_duplicate_publish_releases_its_pin_and_capacity_evicts_idle_history(
@@ -122,7 +122,7 @@ def test_user_kv_duplicate_publish_releases_its_pin_and_capacity_evicts_idle_his
     assert (history.ref_cnt, duplicate.ref_cnt) == (1, 0)
 
     reuse = UserKVRef("a", "v1", 3, digest, "reuse")
-    query = cache.admit(request, reuse.to_wire(), 4)
+    query = cache.admit(request, reuse.to_wire())
     cache.plan_prefill(query, 3)
     assert query.source is not None
     assert not cache.evict_idle(query.source)
@@ -172,7 +172,7 @@ def test_user_kv_reset_restores_pins_on_native_failure(
         cache.reset(native_reset)
     assert cache.epoch == 0 and history.ref_cnt == 1
     reuse = UserKVRef("a", "v1", 2, digest, "reuse")
-    query = cache.admit(request, reuse.to_wire(), 4)
+    query = cache.admit(request, reuse.to_wire())
     cache.plan_prefill(query, 3)
     blocks, computed, boundary = cache.computed_blocks(query)
     assert (blocks.blocks, computed, boundary) == (([history],), 2, 0)

@@ -474,3 +474,36 @@ def _pack_final_beams_kernel(
         history_offset = (position - 1) * WIDTH + parent
         token = tl.load(history_tokens + history_offset, mask=previous, other=0)
         parent = tl.load(history_parents + history_offset, mask=previous, other=0)
+
+
+@triton.jit(do_not_specialize=["batch"])
+def _update_batch_control_kernel(Generated, Finished, Errors, Control, batch, BLOCK: tl.constexpr):
+    row = tl.arange(0, BLOCK)
+    valid = row < batch
+    generated = tl.load(Generated + row, valid, other=0)
+    finished = tl.load(Finished + row, valid, other=True)
+    errors = tl.load(Errors + row, valid, other=0)
+    previous = tl.load(Control)
+    done = tl.min(finished.to(tl.int32), 0) | tl.max((errors != 0).to(tl.int32), 0)
+    tl.store(Control, tl.max(generated, 0) - previous)
+    tl.store(Control + 1, done)
+    tl.store(Control + 2, tl.max(errors, 0))
+
+
+def update_batch_control(
+    generated: torch.Tensor,
+    finished: torch.Tensor,
+    errors: torch.Tensor,
+    control: torch.Tensor,
+    batch: int,
+) -> None:
+    """Replace the admitted count with progress, completion and the batch error."""
+    _update_batch_control_kernel[(1,)](
+        generated,
+        finished,
+        errors,
+        control,
+        batch,
+        triton.next_power_of_2(generated.numel()),
+        num_warps=1,
+    )

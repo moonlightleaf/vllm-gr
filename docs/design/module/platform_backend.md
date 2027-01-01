@@ -89,6 +89,7 @@ platform class before loading the GR MLU platform.
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
+| `get_user_kv_admission_policy(executor)` | Build a User KV admission policy for dense and hybrid layouts after Worker readiness. |
 | `requested_decode_mode(gr)` | Return the explicit mode to verify during worker readiness, or `None` for automatic selection. |
 | `supports_online_trie_reload` | Allow replacement only for the platform's canonical constraint backend. |
 | `collect_attention_by_kind(runner)` | Report initialized backend names by KV kind. MLU and MUSA read a single spec per attention group. Native Ascend and CUDA use per-layer specs. |
@@ -98,6 +99,25 @@ The canonical loader resolves `auto` through the active GR platform. CUDA
 selects `cuda`. Native Ascend and MLU select `platform`, which delegates
 construction to `AscendGRPlatform.create_constraint_backend` or
 `MLUGRPlatform.create_constraint_backend`, respectively.
+
+### User KV admission
+
+Plugins that implement `get_user_kv_graph_policy(executor)` must replace it
+with `get_user_kv_admission_policy(executor)`. User KV startup rejects the old
+hook so a vendor subclass cannot silently inherit a less restrictive policy.
+Return an object implementing `UserKVAdmissionPolicy` with two checks.
+
+- Replace `validate_decode_width(width)` with `validate_beam_params(params)`.
+  The scheduler passes the request's `BeamBatchParams` before registration.
+  Check any additional User KV restrictions on the Beam and per-parent
+  schedules here. CUDA needs no additional check. Ascend requires both
+  schedules to match the fixed width and a B=1 FULL capture for that width.
+- Keep `validate_prefill(query_tokens, kv_tokens)`. The cache checks the
+  actual shape after history lookup and checks a cold retry before eviction.
+  Ascend requires an exact TND query length and a sufficient KV bound.
+
+Raise `ValueError` for an unsupported request or shape. Platforms without
+User KV support need no changes.
 
 ## Configuration and ownership
 
@@ -140,7 +160,8 @@ platform must opt in via `get_hybrid_beam_execution_mode`. A platform returning
 `None` rejects the model even when it shares a device type or a Worker with a
 supported platform. CUDA V2 admits [Qwen3.5 dense and MoE text decoders](../../configuration/README.md#qwen35-text-beam-search-on-cuda)
 for single-rank eager execution, [Prefill graphs](../feature/cuda_prefill_graph.md#hybrid-beam-prefill)
-and fixed-width [Decode graphs](../feature/async_scheduling.md#hybrid-decode-cuda-graphs).
+and [Decode graphs](../feature/async_scheduling.md#hybrid-decode-cuda-graphs)
+at fixed or dynamic widths.
 The Beam pools require uniform full-attention head counts and head size.
 The native GDN layers keep their own state dimensions. vLLM selects the
 dense MLP or sparse experts independently of the attention type.
@@ -148,7 +169,7 @@ dense MLP or sparse experts independently of the attention type.
 The derived `execution_mode` defaults to `default` for existing uniform
 decoders. CUDA selects `prefill_only` for a deployment budget of one output
 token and `hybrid_decode` for a budget of two to eight. The frontend checks
-the fixed beam width and configured prompt counts against the snapshot
+the Beam capacity and configured prompt counts against the snapshot
 without discovering a local device. EngineCore and the Worker recheck the
 local platform and mode.
 The Worker validates the actual cache tensors during KV initialization.

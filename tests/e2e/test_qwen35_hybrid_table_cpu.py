@@ -22,7 +22,7 @@ def test_table_reference_ranks_raw_logits_before_normalization() -> None:
     final = torch.full_like(second, -100.0)
     final[:, 4] = 0
 
-    beams = _table_reference([prefill, second, final], width=4)
+    beams = _table_reference([prefill, second, final], widths=(4,) * 3, candidates=(4,) * 3)
     assert [path[0] for path, _ in beams] == [19, 15, 16, 17]
 
 
@@ -38,7 +38,7 @@ def test_table_reference_breaks_fp32_score_ties_by_parent_then_candidate_rank() 
     local = final.log_softmax(-1)
     assert local[1, 4] > local[0, 5] > local[0, 4]
 
-    beams = _table_reference([prefill, second, final], width=2)
+    beams = _table_reference([prefill, second, final], widths=(2,) * 3, candidates=(2,) * 3)
     assert [path for path, _ in beams] == [(15, 15, 20), (15, 15, 19)]
     assert beams[0][1] == beams[1][1]
 
@@ -58,7 +58,9 @@ def test_table_reference_groups_interleaved_parents_before_final_step() -> None:
         # Token 34 contributes to normalization but is illegal at both Decode steps.
         probs[:, -1] = 1 - probs.sum(dim=1)
 
-    beams = _table_reference([prefill.log(), second.log(), final.log()], width=4)
+    beams = _table_reference(
+        [prefill.log(), second.log(), final.log()], widths=(4,) * 3, candidates=(4,) * 3
+    )
     assert [path for path, _ in beams] == [
         (15, 17, 20),
         (17, 18, 22),
@@ -74,3 +76,19 @@ def test_table_reference_groups_interleaved_parents_before_final_step() -> None:
         ],
         abs=1e-5,
     )
+
+
+def test_table_reference_limits_candidates_before_ranking_parents() -> None:
+    prefill = torch.full((1, 20), -30.0)
+    prefill[0, :2] = torch.tensor([1.0, 0.0])
+    second = torch.full((2, 20), -30.0)
+    second[:, :2] = torch.tensor([[0.1, 0.0], [0.0, -3.0]])
+    final = torch.full_like(second, -30.0)
+    final[:, 4:6] = torch.tensor([[1.0, 0.0], [0.9, 0.0]])
+
+    # With K=2 the second child of token 15 outranks the best child of 16.
+    logits = [prefill, second, final]
+    one = _table_reference(logits, widths=(2, 2, 4), candidates=(2, 1, 2))
+    two = _table_reference(logits, widths=(2, 2, 4), candidates=(2, 2, 2))
+    assert [path for path, _ in one] == [(15, 15, 19), (16, 15, 19), (15, 15, 20), (16, 15, 20)]
+    assert [path for path, _ in two] == [(15, 15, 19), (15, 16, 19), (15, 15, 20), (15, 16, 20)]

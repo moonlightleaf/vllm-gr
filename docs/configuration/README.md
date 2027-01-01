@@ -189,16 +189,17 @@ For unconstrained search, set `max_decode_steps` to the maximum output
 length, from 1 to 8 tokens. The first token comes from Prefill. A request
 with `max_tokens=1` ends there. Longer requests use
 [OneLA Decode](../design/feature/async_scheduling.md#hybrid-beam-prefill-and-decode)
-with a fixed Beam width and a four-tap GDN convolution.
+with a four-tap GDN convolution.
 Keep the hybrid cache manager enabled and disable prefix caching explicitly,
 unless you enable [user-history reuse](#user-history-reuse-for-qwen35-on-cuda).
 Use the CUDA default `gr.worker_decision=True` so that the Worker prepares
 the Top-K workspace during model loading.
-Prefill runs the entire batch in one scheduling iteration. Leave
-`dynamic_beam_widths` and `per_parent_beam_widths` unset, even for a one-entry
-schedule. To return fewer results without changing the search width, set
-`result_width`. The engine selects this mode at startup. There is no extra
-YAML setting.
+Prefill runs the entire batch in one scheduling iteration. A Prefill-only
+deployment (`max_decode_steps=1`) requires a fixed width. Multi-token
+deployments also accept [dynamic Beam schedules](#beam-settings) for up
+to three effective steps. All prompts in a call share the schedule and
+rank their candidates independently. Set `result_width` to return fewer
+sequences without changing the search.
 
 ```python
 from vllm_gr.entrypoints.gr import GRLLM
@@ -242,6 +243,13 @@ with GRLLM(
         print([(s.tokens[-params.max_tokens :], s.cum_logprob) for s in result.sequences])
 ```
 
+For example, set `width = 16` in the example above and replace the two
+width lists with `beam_width=[4, 16, 8]` and `candidate_width=[4, 4, 4]`.
+Each prompt keeps four paths after Prefill, expands to 16 and returns eight.
+The two Decode forwards consume four and 16 rows per prompt. With Decode
+graphs enabled, set `gr.decode_graph_widths=[4]` to capture both input
+widths at startup. The maximum width is already included.
+
 Qwen3.5 uses the same [Beam graph settings](#beam-graph-execution) as OneRec.
 To enable both graphs in the example, pass `enforce_eager=False` and
 `compilation_config={"mode": 0, "cudagraph_mode": "FULL_AND_PIECEWISE"}`
@@ -276,11 +284,13 @@ a multi-token deployment.
 
 GR captures its own Decode graphs for the admitted `gr.beam_batch_sizes`.
 Check `llm.llm_engine.collective_rpc("get_gr_worker_readiness")[0]["graph"]`
-for the captured Decode shapes and per-batch fallback reasons.
+for the captured Decode shapes. Inspect `fallback` for failures at the
+maximum width and `fallback_shapes` for individual batch and width pairs.
 
 For a [three-level SID table](#constraint-table), set `constraint_mode="table"`,
-configure `constraint_table` with the tokenizer and artifact digests, and use
-`beam_width=[width] * 3`, `candidate_width=[width] * 3` and `max_decode_steps=3`.
+configure `constraint_table` with the tokenizer and artifact digests, set
+`max_decode_steps=3` and supply three entries in both width lists. The table's
+`max_top_k` must cover every declared per-parent width, including overrides.
 The same `beam_batch_sizes` apply. Each prompt generates three tokens.
 The selector ranks legal children separately for each prompt and normalizes
 scores over the full projected vocabulary window, including tokens outside
@@ -300,13 +310,14 @@ and `VLLM_GR_QWEN35_MOE_MODEL` for Qwen3.5-35B-A3B. Each checkpoint can
 be tested independently. A separate native vLLM process supplies the
 full-vocabulary Prefill logits for comparison at Beam widths 1, 4 and 20.
 The [Decode integration test](../../tests/e2e/test_qwen35_hybrid_decode_gpu.py)
-follows the selected parents with independent native GDN states at width 20
-and compares layer outputs bit for bit at batch sizes 1, 2 and 4.
+compares layer outputs bit for bit against independent native GDN states.
+It covers fixed width at batch sizes 1, 2 and 4, plus growing and shrinking
+beams with two prompts.
 The [graph test](../../tests/e2e/test_qwen35_hybrid_graph_gpu.py) compares
 GDN prompt states and logits against an equally padded Prefill without
 replay. It checks Decode logits bit for bit against eager execution across
-batch sizes and output lengths. It also checks that a two-token deployment can fall back to eager
-Decode for one batch size while replaying the others.
+batch sizes, input widths and output lengths. A fallback for one shape
+leaves other shapes available for replay.
 The [table test](../../tests/e2e/test_qwen35_hybrid_table_gpu.py)
 checks each prompt's ranked tokens and cumulative scores against an FP32
 reference in both modes.
@@ -557,6 +568,10 @@ Start from the [Qwen3.5 configuration](#qwen35-text-beam-search-on-cuda), then:
 - Set `gr.user_kv` as above, and keep `constraint_mode="none"`.
 - Keep `1` in `gr.beam_batch_sizes`. A request with a history runs alone, and
   the other sizes serve requests without one.
+
+A history stores prompt pages and GDN states independently of the Beam
+schedule. You can populate it at a fixed width and reuse it with a dynamic
+schedule, or change the schedule between requests.
 
 `populate` saves one state per GDN group at the last checkpoint position inside
 the history. With the vLLM Triton GDN backend, this position is a multiple of 64

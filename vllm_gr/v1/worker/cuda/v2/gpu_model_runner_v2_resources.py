@@ -15,6 +15,7 @@ from vllm_gr.models.beam_model_spec import (
     GDNLayerSpec,
 )
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit, beam_limits
+from vllm_gr.v1.beam.dynamic_width import prune_stage_pools
 from vllm_gr.v1.beam.kv_cache_mapping import BeamKVCacheMapping
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
@@ -495,6 +496,10 @@ def close_v2_runtime(runner: Any) -> None:
     ):
         if hasattr(runner, name):
             delattr(runner, name)
+    # Hybrid context survives graph profiling. Only its capacity pool is model-owned.
+    context = getattr(runner, "_gr_hybrid_beam_context", None)
+    if context is not None:
+        prune_stage_pools(context, ())
 
 
 def startup_decode_batches(worker: Any) -> tuple[int, ...]:
@@ -525,11 +530,7 @@ def capture_multibatch_forward(
         cfg = _get_gr_config(worker)
         max_width = cfg.beam_max_width
         assert max_width is not None
-        # Hybrid Beam admits fixed widths only. Profiling and final capture
-        # must not synthesize dynamic requests for those workers.
-        capture_widths: tuple[int, ...] = (max_width,)
-        if cfg.beam_graph_widths and not getattr(worker.model_config, "is_hybrid", False):
-            capture_widths = tuple(sorted({max_width, *cfg.beam_graph_widths}, reverse=True))
+        capture_widths = tuple(sorted({max_width, *(cfg.beam_graph_widths or ())}, reverse=True))
         total_shapes = len(batches) * len(capture_widths)
         runtime = get_v2_runtime(worker)
         if runtime.startup_failures is not None:

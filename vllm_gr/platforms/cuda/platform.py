@@ -13,9 +13,12 @@ from ..interface import GRPlatform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.executor.abstract import Executor
 
     from vllm_gr.models.beam_model_spec import BeamModelSpec
     from vllm_gr.v1.beam.admission import BeamExecutionMode
+    from vllm_gr.v1.beam.batch_contracts import BeamBatchParams
+    from vllm_gr.v1.core.user_kv_cache import UserKVAdmissionPolicy
 
 
 def _supports_hybrid_beam(model_spec: BeamModelSpec) -> bool:
@@ -106,6 +109,16 @@ def _cuda_hybrid_execution_mode(
     return "hybrid_decode"
 
 
+class CudaUserKVAdmissionPolicy:
+    """CUDA User KV requests do not require a matching capture at admission."""
+
+    def validate_beam_params(self, params: BeamBatchParams) -> None:
+        pass
+
+    def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None:
+        pass
+
+
 class CudaGRPlatform(GRPlatform, CudaPlatform):
     native_platform_type = CudaPlatformBase
     backend_id = "cuda"
@@ -152,6 +165,9 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         if 1 not in gr_config.deployment.beam_batch_sizes:
             # Requests with a history run alone. Other sizes can serve ordinary requests.
             raise ValueError("CUDA hybrid User KV requires 1 in gr.beam_batch_sizes")
+
+    def get_user_kv_admission_policy(self, executor: Executor) -> UserKVAdmissionPolicy:
+        return CudaUserKVAdmissionPolicy()
 
     def check_environment(self) -> dict[str, str]:
         from ..compat import check_vllm_runtime

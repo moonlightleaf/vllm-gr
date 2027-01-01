@@ -11,9 +11,9 @@ import torch
 
 from tests.helpers.gr_config import worker_config
 from vllm_gr.config import GRConfig
+from vllm_gr.config.beam_widths import uses_dynamic_beam
 from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
-from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import uses_dynamic_beam
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
     V2RuntimeState,
@@ -32,19 +32,12 @@ from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
     ],
 )
 def test_dynamic_route_depends_only_on_search_geometry(widths, expected):
-    assert (
-        uses_dynamic_beam(SimpleNamespace(beam_width=128, dynamic_beam_widths=widths)) is expected
-    )
+    assert uses_dynamic_beam(128, widths, None) is expected
 
 
 def test_per_parent_beam_widths_uses_dynamic_selection_path():
-    assert uses_dynamic_beam(
-        SimpleNamespace(
-            beam_width=128,
-            dynamic_beam_widths=(128, 128, 128),
-            per_parent_beam_widths=(64, 32, 16),
-        )
-    )
+    assert uses_dynamic_beam(128, None, (128, 128, 128))
+    assert uses_dynamic_beam(128, (128, 128, 128), (128, 32, 16))
 
 
 def test_discard_dynamic_graphs_drops_runtime_capture_refusals():

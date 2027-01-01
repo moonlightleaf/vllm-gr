@@ -180,9 +180,14 @@ block hashes, since their GDN blocks do not follow Decode.
 [OneLA](../../../vllm_gr/v1/worker/cuda/onela_backend.py) replaces only
 the GDN core in the current Decode forward context. Projections, gating,
 normalization and the MLP stay in the model. Full attention uses the Beam
-prefix and suffix pools. At each step, the Worker resolves direct selection
-parents once into the first `step` entries of each path in a shared
-`[batch, width, max_decode_steps - 2]` buffer. Paths exclude the Prefill root.
+prefix and suffix pools. Dynamic selection returns the same prompt-local
+parents used to gather the suffix K/V. Before the next Decode, the Worker
+resolves these parents once into the first `step` entries of each path in a
+shared `[batch, max_width, max_decode_steps - 2]` buffer. Each layer reads a
+view of the current input width. The history keeps its capacity stride, so
+a child can still read a high-index parent after the beam shrinks. Each
+write marks unused slots invalid to exclude stale rows after expansion.
+Paths exclude the Prefill root.
 Parent indices are local to a prompt. If a live branch points to an
 unwritten row, OneLA masks the branch and sets the error
 code for that prompt on the device. The Beam API returns one failure
@@ -227,8 +232,8 @@ the batch reference.
 
 With [Decode graphs enabled](../../configuration/README.md#qwen35-text-beam-search-on-cuda),
 the CUDA V2 runner uses the same Beam graph registry as OneRec. At startup
-it retains one forward graph per successfully captured batch size and fixed
-Beam width. Capture uses masked lanes and empty prompt bindings. Each batch
+it retains one forward graph per successfully captured batch size and Decode
+input width. Capture uses masked lanes and empty prompt bindings. Each batch
 that needs Decode fills the slot table before [Prefill](cuda_prefill_graph.md#hybrid-beam-prefill).
 The addresses stay fixed
 across batches, while the slot IDs follow the current prompt order.
@@ -237,7 +242,8 @@ Parent resolution runs outside the graph. It writes the current step and
 the request's history limit (`max_tokens - 2`) to two device integers in
 the workspace. Convolution and GDN use the step to read live ancestors.
 GDN also checks the limit before appending a record. For example, a
-three-token request replays the same graph twice. The first Decode writes
+three-token request with equal input widths replays the same graph twice.
+The first Decode writes
 one record per active beam. The second reads that record and skips the
 write, even if the workspace has spare capacity. A two-token deployment
 needs no history records. The LM head, Beam selection and output processing

@@ -49,7 +49,6 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     LOCAL_TILE_SIZE,
     SLICE_AUTO,
     GPUBeamStageRunner,
-    _batch_finished,
     _HeadLogits,
     get_stage_runner,
     head_slice_plan,
@@ -67,9 +66,21 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unav
 
 
 def test_batch_finishes_only_when_all_members_finish_or_any_member_errors():
-    assert not _batch_finished(torch.tensor([True, False]), torch.tensor([0, 0])).item()
-    assert _batch_finished(torch.tensor([True, True]), torch.tensor([0, 0])).item()
-    assert _batch_finished(torch.tensor([False, False]), torch.tensor([0, 1])).item()
+    from vllm_gr.ops.cuda.beam_state import update_batch_control
+
+    # Ignore inactive storage and report progress since the previous dispatch.
+    counts = torch.tensor([2, 5, 4, 9], dtype=torch.int32, device="cuda")
+    for flags, errors, expected in (
+        ([True, False, True], [0, 0, 0], [3, 0, 0]),
+        ([True, True, True], [0, 0, 0], [3, 1, 0]),
+        ([False, False, False], [0, 1, 0], [3, 1, 1]),
+        ([False, False, False], [3, 0, 2], [3, 1, 3]),
+    ):
+        control = counts.new_tensor([2, -1, -1])
+        finished = torch.tensor([*flags, False], device="cuda")
+        codes = counts.new_tensor([*errors, 6])
+        update_batch_control(counts, finished, codes, control, 3)
+        assert control.tolist() == expected
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -673,8 +684,6 @@ def test_session_init_binding_rejected_before_writes(fault):
 @pytest.mark.parametrize("fault", ["none", "uninitialized", "finished", "error", "step", "count"])
 @pytest.mark.parametrize("step", [0, 1])
 def test_single_decode_matches_batched_binding(step, fault):
-    from vllm_gr.v1.worker.cuda import gr_inputs
-
     owner = runtime()
     state = owner.beam.state
     state.is_initialized[0] = fault != "uninitialized"
@@ -690,6 +699,57 @@ def test_single_decode_matches_batched_binding(step, fault):
     buffers = GRInputBuffers(4, 64, 16, "cuda")
     prepared = buffers.prepare_cpu(metadata(step + 1), owner.binding, block_ids=[[1]], slot=0)
     owner.device_positions = buffers.upload(prepared)["positions"]
+    _check_decode_binding(owner, prepared, 4, step)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("width", [1, 3, 129, 256])
+@pytest.mark.parametrize("fault", ["none", "finished", "error", "step"])
+def test_batched_decode_matches_torch_binding(width, fault):
+    from vllm_gr.v1.beam.attention_context import BeamDecisionBuffers
+    from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
+
+    # Cross a tile boundary and distinguish the live width from the row stride.
+    owner = runtime()
+    batch, step, capacity = 3, 1, 256
+    decision = BeamDecisionBuffers(batch, capacity, 3, torch.device("cuda"), torch.float16)
+    state = owner.beam.state = BeamSearchState(decision, beam_width=capacity, max_new_tokens=3)
+    rows = batch * width
+    state.is_initialized.fill_(True)
+    state.is_finished.zero_()
+    state.error_code.zero_()
+    state.num_generated_tokens.fill_(step + 1)
+    state.num_decode_steps.fill_(step)
+    state.is_finished[1] = fault == "finished"
+    state.error_code[1] = 3 if fault == "error" else 0
+    state.num_decode_steps[1] = step + int(fault == "step")
+    state.active_mask.fill_(True)
+    state.active_mask[0, 0] = False
+    for tensor in (state.input_ids, state.sequence):
+        tensor.copy_(torch.arange(tensor.numel(), device="cuda").view_as(tensor))
+
+    owner.bindings = tuple(replace(owner.binding, state_row=i) for i in range(batch))
+    owner.state_rows = torch.arange(batch, device="cuda")
+    owner.device_positions = torch.arange(rows, device="cuda", dtype=torch.int32) + 7
+    owner.execution_mask = state.active_mask.new_empty(rows)
+    owner.input_ids = state.input_ids.new_empty(rows)
+    owner.positions = owner.positions.new_empty(rows)
+    owner.prefixes = state.input_ids.new_empty((rows, 5))[:, :3]
+    owner.metadata.suffix_seqlens_kv_device = state.input_ids.new_empty(rows)
+    owner.metadata.suffix_cu_seqlens_k_device = state.input_ids.new_empty(rows + 1)
+    prepared = SimpleNamespace(
+        binding=owner.bindings,
+        metadata=metadata(step + 1),
+        batch_view=SimpleNamespace(input_width=width),
+    )
+    _check_decode_binding(owner, prepared, width, step)
+
+
+def _check_decode_binding(owner, prepared, width, step):
+    from vllm_gr.v1.worker.cuda import gr_inputs
+
+    state = owner.beam.state
     outputs = (
         owner.input_ids,
         owner.positions,
@@ -700,7 +760,7 @@ def test_single_decode_matches_batched_binding(step, fault):
         owner.metadata.suffix_cu_seqlens_k_device,
     )
     initial = state.error_code.clone()
-    gr_inputs._bind_device_inputs_torch(owner, 4, step)
+    gr_inputs._bind_device_inputs_torch(owner, width, step)
     expected = [x.clone() for x in (*outputs, state.error_code)]
     state.error_code.copy_(initial)
     for x in outputs:
@@ -955,7 +1015,8 @@ def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     )
     first = replace(metadata(1), kv_blocks=((1,),))
     owner.prepared = owner.prepare_cpu(first, 0)
-    owner._bind_attention(first)
+    with patch("vllm_gr.v1.attention.backends.beam_attn_gpu.copy", side_effect=AssertionError):
+        owner._bind_attention(first)
     old = owner.metadata
     graph = owner.graph = object()
     changed = replace(

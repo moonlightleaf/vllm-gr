@@ -19,6 +19,17 @@ def request_width_schedules(
     return dynamic, per_parent
 
 
+def uses_dynamic_beam(
+    beam_width: int,
+    dynamic_beam_widths: Sequence[int] | None,
+    per_parent_beam_widths: Sequence[int] | None,
+) -> bool:
+    """Only search geometry requires dynamic state; output limits do not."""
+    return per_parent_beam_widths is not None or (
+        dynamic_beam_widths is not None and any(w != beam_width for w in dynamic_beam_widths)
+    )
+
+
 def stage_candidate_width(
     output_width: int, candidate_width: int | None, per_parent: Sequence[int] | None, stage: int
 ) -> int:

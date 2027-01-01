@@ -7,10 +7,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from vllm_gr.config import GRConfig
+from vllm_gr.config import GRConfig, resolve_candidate_width
+from vllm_gr.config.beam_widths import uses_dynamic_beam
 from vllm_gr.config.execution import require_beam_config
+from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG
 from vllm_gr.v1.beam.admission import (
+    BeamExecutionMode,
     beam_limits,
     validate_beam_batch,
     validate_gr_batch_size,
@@ -26,31 +29,26 @@ from vllm_gr.v1.beam.batch_contracts import (
 from vllm_gr.v1.beam.dispatch import validate_dispatch_request
 
 
-def _reject_candidate_width_below_dynamic_schedule(
-    gr_config: Any,
-    params: BeamBatchParams,
-) -> None:
-    """A configured K must cover every dynamic stage width.
-
-    An explicit request-level ``per_parent_beam_widths`` schedule takes
-    precedence over the configured scalar and is validated on its own.
-
-    K is forwarded to every stage, so each stage samples K candidates per
-    parent and keeps its own ``output_width``: ``K=4`` with ``(2, 2, 2)`` runs
-    TopK=4 and retains 2.  The one unsupported combination is a stage that
-    retains more beams than its parents supply candidates.  This reads the
-    *configured* K so the rejection is a request-level error at admission
-    instead of a contract failure deep in the worker.  Leaving K unset keeps
-    dynamic Beam widths working exactly as before.
-    """
-
-    if params.per_parent_beam_widths is not None:
+def _validate_dynamic_candidate_widths(gr_config: GRConfig, params: BeamBatchParams) -> None:
+    """An explicit per-parent schedule overrides the configured scalar K."""
+    per_parent = params.per_parent_beam_widths
+    if per_parent is not None:
+        # Table capacity applies to the declared K, even when a stage retains fewer beams.
+        table = runtime_constraint_table(gr_config)
+        if table is None:
+            return
+        assert table.max_top_k is not None
+        required = max(per_parent)
+        if required > table.max_top_k:
+            raise ValueError(
+                f"candidate_width={required} exceeds constraint_table.max_top_k={table.max_top_k}"
+            )
         return
+
+    # Without an override, the configured K must cover every stage width.
     widths = params.dynamic_beam_widths
-    if widths is None:
-        return
     configured = gr_config.beam_candidate_width
-    if configured is None:
+    if widths is None or configured is None:
         return
     for index, width in enumerate(widths):
         if width > configured:
@@ -61,15 +59,28 @@ def _reject_candidate_width_below_dynamic_schedule(
             )
 
 
-def _validate_hybrid_request(request: BeamBatchRequest, gr_config: GRConfig) -> None:
+def _validate_hybrid_request(
+    request: BeamBatchRequest, gr_config: GRConfig, mode: BeamExecutionMode
+) -> None:
     params = request.beam_params
-    if (
-        params.beam_width != gr_config.beam_max_width
-        or params.candidate_width not in (None, params.beam_width)
-        or params.dynamic_beam_widths is not None
-        or params.per_parent_beam_widths is not None
-    ):
-        raise ValueError("Hybrid Beam requires fixed beam_width and candidate_width")
+    if params.beam_width != gr_config.beam_max_width:
+        raise ValueError(f"Hybrid Beam requires beam_width={gr_config.beam_max_width}")
+    widths = params.dynamic_beam_widths
+    per_parent = params.per_parent_beam_widths
+    if mode == "prefill_only" and (widths is not None or per_parent is not None):
+        raise ValueError("Prefill-only Beam requires fixed beam_width and candidate_width")
+
+    candidate_width = params.candidate_width
+    if not uses_dynamic_beam(params.beam_width, widths, per_parent):
+        # Fixed buffers use the prewarmed column count. Direct Core submissions
+        # without a scalar K sample beam_width columns, even when configured K differs.
+        candidate_width = candidate_width or params.beam_width
+        if candidate_width < params.beam_width:
+            raise ValueError("Fixed Hybrid Beam requires candidate_width >= beam_width at Prefill")
+    configured = resolve_candidate_width(gr_config)
+    if candidate_width is not None and candidate_width != configured:
+        raise ValueError(f"Hybrid Beam requires candidate_width={configured}")
+
     if gr_config.user_kv.enabled:
         return
     for item in request.items:
@@ -97,10 +108,10 @@ def validate_gr_request(
         gr_config = GRConfig.from_vllm_config(config)
         validate_gr_batch_size(gr_config, len(request.items))
         validate_gr_generation_budget(gr_config, request.beam_params.max_tokens)
-        _reject_candidate_width_below_dynamic_schedule(gr_config, request.beam_params)
+        _validate_dynamic_candidate_widths(gr_config, request.beam_params)
         limits = beam_limits(config)
         if limits.execution_mode in ("prefill_only", "hybrid_decode"):
-            _validate_hybrid_request(request, gr_config)
+            _validate_hybrid_request(request, gr_config, limits.execution_mode)
         validate_beam_batch(request, limits)
 
 

@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, patch
 
 import msgspec
 import numpy as np
@@ -29,7 +30,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.helpers.beam_requests import make_batch_request
-from tests.helpers.gr_config import publish_test_limits
+from tests.helpers.gr_config import publish_test_limits, test_platform
 from vllm_gr.config.scheduler import select_gr_scheduler
 from vllm_gr.v1.beam.batch_contracts import (
     PREFILL_BUDGET_EXCEEDED_CODE,
@@ -915,8 +916,9 @@ def _hybrid_checkpoint_scheduler(tmp_path, *, usable=19, alignment=8, max_blocks
     select_gr_scheduler(config)
     scheduler = config.scheduler_config.get_scheduler_cls()(config, kv, structured, block_size=16)
     scheduler.beam_kv_cache_mapping = get_beam_kv_cache_mapping(get_beam_model_spec(model), kv)
-    engine = SimpleNamespace(scheduler=scheduler, vllm_config=config)
-    init_user_kv_cache(engine, GRConfig.from_vllm_config(config))
+    engine = SimpleNamespace(scheduler=scheduler, vllm_config=config, model_executor=Mock())
+    with patch("vllm_gr.platforms.get_current_gr_platform", return_value=test_platform("cuda")):
+        init_user_kv_cache(engine, GRConfig.from_vllm_config(config))
     return scheduler
 
 

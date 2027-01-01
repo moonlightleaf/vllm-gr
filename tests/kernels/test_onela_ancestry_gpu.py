@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Fixed-width Beam links to OneLA Decode history."""
+"""Request-local Beam links to OneLA Decode history."""
 
 import pytest
 import torch
@@ -72,6 +72,55 @@ def test_parent_links_and_failures_are_local_to_each_prompt() -> None:
     assert paths.tolist() == [[[-1, -1], [0, 1], [2, 0]], [[1, 1], [0, 2], [0, 2]]]
     assert active.tolist() == [[False, True, True], [True] * 3]
     assert error.tolist() == [6, 0]
+
+
+def test_dynamic_parents_reuse_capacity_without_stale_links() -> None:
+    batch, capacity, depth = 2, 20, 6
+    parents = torch.full((batch, 3, capacity), -1, device="cuda", dtype=torch.int32)
+    written = torch.zeros(depth * batch, capacity, device="cuda", dtype=torch.bool)
+    paths = parents.new_full((batch, capacity, depth), -1)
+    progress, error = parents.new_empty(2), parents.new_zeros(batch)
+    mask = written.new_ones(batch * capacity)
+
+    def resolve(step: int, width: int) -> torch.Tensor:
+        active = mask[: batch * width].view(batch, width)
+        resolve_onela_parents(parents, active, written, paths, error, step, 6, progress=progress)
+        assert progress.tolist() == [step, 1]
+        return active
+
+    # Shrink from 20 to 8. The second prompt can still use its parent 17.
+    resolve(0, capacity)
+    parents[0, 1, :8] = 3
+    parents[1, 1, :8] = 17
+    assert resolve(1, 8).all()
+    assert paths[:, :8, 0].tolist() == [[3] * 8, [17] * 8]
+    assert not error.any()
+
+    # Reuse the same storage for 4 -> 16. Inactive and stale rows must disappear.
+    mask[1:4:2] = False
+    resolve(0, 4)
+    assert written[0].tolist() == [True, False, True, False] + [False] * 16
+    assert written[1].tolist() == [True] * 4 + [False] * 16
+    parents[:, 1, :16] = 2
+    parents[0, 1, :3] = parents.new_tensor([1, 12, capacity])
+    parents[1, 1, 0] = -1
+    mask.fill_(True)
+    mask[16] = False  # Invalid parent on an inactive lane is harmless.
+    active = resolve(1, 16)
+    assert active.tolist() == [[False] * 3 + [True] * 13, [False] + [True] * 15]
+    assert paths[:, :16, 0].tolist() == [[-1] * 3 + [2] * 13, [-1] + [2] * 15]
+    assert error.tolist() == [6, 0]
+    assert not written[batch:].any()
+
+
+def test_reject_invalid_active_width_or_layout() -> None:
+    paths = torch.empty(2, 4, 0, device="cuda", dtype=torch.int32)
+    parents, error, progress = paths.new_empty(2, 2, 4), paths.new_zeros(2), paths.new_empty(2)
+    mask = torch.ones(2, 5, device="cuda", dtype=torch.bool)
+    written = mask.new_empty(0, 4)
+    for bad in (mask[:, :0], mask, mask.flatten(), mask[:1, :3], mask[:, :3]):
+        with pytest.raises(ValueError, match="OneLA"):
+            resolve_onela_parents(parents, bad, written, paths, error, 0, 6, progress=progress)
 
 
 @pytest.mark.parametrize("slots", [0, 1, 3, 6])  # type: ignore[misc]

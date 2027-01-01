@@ -7,6 +7,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import msgspec
 import pytest
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -22,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
+from tests.helpers.beam_requests import make_batch_request
 from tests.helpers.gr_config import config_host
 from vllm_gr import platforms
 from vllm_gr.config.models import GRConfig, UserKVConfig
@@ -128,6 +130,23 @@ def test_user_kv_engine_rejects_static_config_before_native_init(
     native_init.assert_not_called()
 
 
+def test_user_kv_rejects_stale_platform_override_before_worker_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.helpers.cuda_platform import CudaGRPlatform
+
+    class VendorPlatform(CudaGRPlatform):
+        def get_user_kv_graph_policy(self, executor: object) -> None:
+            raise AssertionError("obsolete hook must not run")
+
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **_: VendorPlatform())
+    native_init = Mock()
+    monkeypatch.setattr(EngineCore, "__init__", native_init)
+    with pytest.raises(ValueError, match="get_user_kv_admission_policy"):
+        GREngineCore(_runtime(), Mock(), False)
+    native_init.assert_not_called()
+
+
 def test_user_kv_init_accepts_ascend_normalized_config(
     monkeypatch: pytest.MonkeyPatch, engine: GREngineCore
 ) -> None:
@@ -145,13 +164,14 @@ def test_user_kv_init_accepts_ascend_normalized_config(
 
     engine.model_executor.collective_rpc.assert_called_once_with(_GRAPH_RPC)
     engine.scheduler.bind_gr_trie_count.assert_called_once_with(1)
-    policy = engine.scheduler._gr_user_kv_cache.graph_policy
+    policy = engine.scheduler._gr_user_kv_cache.admission_policy
     policy.validate_prefill(16, 32)
-    policy.validate_decode_width(8)
+    params = make_batch_request().beam_params
+    policy.validate_beam_params(msgspec.structs.replace(params, beam_width=8))
     with pytest.raises(ValueError, match="exact TND Prefill"):
         policy.validate_prefill(16, 129)
     with pytest.raises(ValueError, match="xllm Beam FULL"):
-        policy.validate_decode_width(16)
+        policy.validate_beam_params(msgspec.structs.replace(params, beam_width=16))
     engine.model_executor.shutdown.assert_not_called()
 
 

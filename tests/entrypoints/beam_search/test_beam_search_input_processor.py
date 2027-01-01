@@ -661,6 +661,42 @@ def test_unconstrained_v2_candidate_width_reaches_request_metadata() -> None:
     assert request.beam_params.candidate_width == 8
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
+def test_hybrid_decode_inherits_and_overrides_widths(online: bool) -> None:
+    canonical = _canonical_gr_config(enabled=False)
+    canonical["gr"].update(
+        beam_width=[4, 16, 8], candidate_width=[4, 4, 4], result_width=8, worker_decision=True
+    )
+    engine = _make_engine(additional_config={"vllm_gr": canonical})
+    config = engine.vllm_config
+    config.model_config.is_hybrid = True
+    config.model_config.max_logprobs = 4
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+    config.additional_config["vllm_gr_limits"]["execution_mode"] = "hybrid_decode"
+
+    def prepare(steps: int, **overrides: Any) -> BeamBatchRequest:
+        params = BeamSearchParams(beam_width=16, max_tokens=steps, ignore_eos=True, **overrides)
+        return _prepare_request(engine, [1, 2], params, online=online)
+
+    with pytest.raises(VLLMValidationError, match="result_width"):
+        prepare(1)
+    for steps in (1, 2, 3):
+        request = prepare(steps, result_width=4) if steps == 1 else prepare(steps)
+        assert request.beam_params.dynamic_beam_widths == (4, 16, 8)[:steps]
+        assert request.beam_params.per_parent_beam_widths == (4,) * steps
+        assert request.beam_params.candidate_width == 4
+        assert request.output_options.num_return_sequences == (4 if steps == 1 else 8)
+
+    request = prepare(
+        3, dynamic_beam_widths=[16, 8, 4], per_parent_beam_widths=[16, 2, 1], result_width=2
+    )
+    assert request.beam_params.dynamic_beam_widths == (16, 8, 4)
+    assert request.beam_params.per_parent_beam_widths == (16, 2, 1)
+    assert request.output_options.num_return_sequences == 2
+
+
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("widths", [None, [4, 4, 4], [4, 2, 1]])  # type: ignore[misc]
 def test_request_k_schedule_overrides_startup_candidate_width(
@@ -1047,15 +1083,18 @@ def test_npu_unconstrained_request_enforces_supported_generation_length(
 
 
 @pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("capacity", [4, 8])  # type: ignore[misc]
-def test_npu_per_parent_capacity_is_checked_before_submission(online: bool, capacity: int) -> None:
-    canonical = _canonical_gr_config(backend="npu")
+def test_per_parent_capacity_is_checked_before_submission(
+    device: str, online: bool, capacity: int
+) -> None:
+    canonical = _canonical_gr_config(backend=device)
     canonical["gr"].update(beam_width=[4, 4, 4], candidate_width=[4, 4, 4], worker_decision=True)
     canonical["gr"]["constraint_table"].update(max_top_k=capacity)
     engine = _make_engine(additional_config={"vllm_gr": canonical})
-    engine.vllm_config.device_config = SimpleNamespace(device="npu")
-    publish_test_limits(engine.vllm_config, "npu")
+    engine.vllm_config.device_config = SimpleNamespace(device=device)
+    publish_test_limits(engine.vllm_config, device)
     params = BeamSearchParams(
         beam_width=4, per_parent_beam_widths=[4, 8, 1], max_tokens=3, ignore_eos=True
     )
@@ -1249,9 +1288,7 @@ pytestmark = pytest.mark.cpu_test
 @pytest.mark.l1  # type: ignore[misc]
 def test_enginecore_rejects_unconstrained_candidate_width_below_stage_width() -> None:
     from vllm_gr.config import gr_config_from_mapping
-    from vllm_gr.v1.engine.beam_admission import (
-        _reject_candidate_width_below_dynamic_schedule,
-    )
+    from vllm_gr.v1.engine.beam_admission import _validate_dynamic_candidate_widths
 
     config = gr_config_from_mapping(
         {
@@ -1265,7 +1302,7 @@ def test_enginecore_rejects_unconstrained_candidate_width_below_stage_width() ->
     )
     params = SimpleNamespace(dynamic_beam_widths=(2, 4, 4), per_parent_beam_widths=None)
     with pytest.raises(ValueError, match=r"dynamic_beam_widths\[1\]"):
-        _reject_candidate_width_below_dynamic_schedule(config, params)
+        _validate_dynamic_candidate_widths(config, params)
 
 
 def _request_defaults_host(**settings: Any) -> Any:

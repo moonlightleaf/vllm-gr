@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from vllm_gr.models.beam_model_spec import BeamModelSpec
     from vllm_gr.v1.beam.admission import BeamExecutionMode, BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
-    from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
+    from vllm_gr.v1.core.user_kv_cache import UserKVAdmissionPolicy
 
 
 def _building_gr_attention_engine() -> bool:
@@ -222,9 +222,9 @@ class GRPlatform(Platform):
         """Validate opt-in User KV settings for models with recurrent state."""
         raise ValueError("Hybrid Beam does not support User KV on this platform")
 
-    def get_user_kv_graph_policy(self, executor: Executor) -> UserKVGraphPolicy:
-        """Read the graph policy after Worker startup and native KV validation."""
-        raise NotImplementedError(f"{self.backend_id} has no User KV graph policy")
+    def get_user_kv_admission_policy(self, executor: Executor) -> UserKVAdmissionPolicy:
+        """Build the admission policy after Worker startup and native KV validation."""
+        raise NotImplementedError(f"{self.backend_id} has no User KV admission policy")
 
 
 class UnspecifiedGRPlatform(GRPlatform):

@@ -72,6 +72,19 @@ def sample_owner(monkeypatch: pytest.MonkeyPatch) -> Any:
         copy_stream=Mock(),
         copy_done=[Mock()],
     )
+
+    def update_control(
+        generated: torch.Tensor,
+        finished: torch.Tensor,
+        errors: torch.Tensor,
+        control: torch.Tensor,
+        batch: int,
+    ) -> None:
+        control[0] = generated[:batch].amax() - control[0]
+        control[1] = finished[:batch].all() | (errors[:batch] != 0).any()
+        control[2] = errors[:batch].amax()
+
+    monkeypatch.setattr(stages, "update_batch_control", update_control)
     monkeypatch.setattr(torch.cuda, "current_stream", Mock(return_value=object()))
     monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
     monkeypatch.setattr(

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_gr.platforms.npu.user_kv import load_ascend_user_kv_graph_policy
+from vllm_gr.platforms.npu.user_kv import load_ascend_user_kv_admission_policy
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -22,14 +22,16 @@ def test_native_policy_admits_only_exact_tnd_and_single_batch_decode() -> None:
             }
         ]
 
-    policy = load_ascend_user_kv_graph_policy(SimpleNamespace(collective_rpc=collective_rpc))
+    policy = load_ascend_user_kv_admission_policy(SimpleNamespace(collective_rpc=collective_rpc))
     policy.validate_prefill(8, 136)
-    policy.validate_decode_width(4)
+    params = SimpleNamespace(beam_width=4, dynamic_beam_widths=None, per_parent_beam_widths=None)
+    policy.validate_beam_params(params)
     for query, kv in ((16, 16), (7, 136), (8, 513)):
         with pytest.raises(ValueError, match="exact TND"):
             policy.validate_prefill(query, kv)
+    params.beam_width = 8
     with pytest.raises(ValueError, match="captured xllm"):
-        policy.validate_decode_width(8)
+        policy.validate_beam_params(params)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -49,4 +51,4 @@ def test_native_policy_fails_without_required_captures(
         ]
     )
     with pytest.raises(ValueError, match=message):
-        load_ascend_user_kv_graph_policy(executor)
+        load_ascend_user_kv_admission_policy(executor)

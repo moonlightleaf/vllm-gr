@@ -345,20 +345,21 @@ def test_graph_replay(hk: int, hv: int) -> None:
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "width,k,v", [(32, 128, 128), (33, 128, 128), (5, 80, 65)]
+    "width,capacity,k,v",
+    [(32, 32, 128, 128), (33, 33, 128, 128), (5, 5, 80, 65), (7, 20, 128, 128)],
 )
-def test_graph_replay_device_progress(width: int, k: int, v: int) -> None:
+def test_graph_replay_device_progress(width: int, capacity: int, k: int, v: int) -> None:
     """Reuse one graph across long and short sessions without clearing stale history."""
     torch.manual_seed(197)
     # Exercise both sides of the 64-row tile threshold and partial K/V tiles.
-    batch, capacity, hk, hv = 2, 6, 2, 4
+    batch, depth, hk, hv = 2, 6, 2, 4
     rows, channels = batch * width, 2 * hk * k + hv * v
     prompt_slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
-    progress = prompt_slots.new_tensor([0, capacity])
-    paths = prompt_slots.new_full((batch, width, capacity), -1)
+    progress = prompt_slots.new_tensor([0, depth])
+    paths = prompt_slots.new_full((batch, capacity, depth), -1)[:, :width]
     active = torch.ones(batch, width, device="cuda", dtype=torch.bool)
     state = torch.randn(3, hv, v, k, device="cuda")
-    records = _history(capacity, batch, width, hk, hv, k, v)
+    records = _history(depth, batch, capacity, hk, hv, k, v)
     reference = OneLAHistory(*(x.clone() for x in records))
     raw = _rand(rows, channels)
     conv = (raw, _rand(channels, 4), None, _rand(3, channels, 3))
@@ -392,7 +393,7 @@ def test_graph_replay_device_progress(width: int, k: int, v: int) -> None:
 
     requests = torch.arange(batch, device="cuda")[:, None]
     active[0, -1] = False
-    for slots in (capacity, 2, 0, 4):
+    for slots in (depth, 2, 0, 4):
         prompt_slots.copy_(prompt_slots.flip(0))
         matrices = state[prompt_slots, None]
         progress[1] = slots

@@ -39,8 +39,9 @@ ModelRunner V2 uses views of fixed worker-owned Decode storage
 configured `(batch_size, width)` shapes at startup. For dynamic Beam,
 `gr.decode_graph_widths` adds extra Decode input widths to the maximum
 width for each admitted batch size (at most eight distinct widths in total).
-Hybrid Beam uses only the maximum width for both memory profiling and
-startup capture, even when extra widths are configured.
+Hybrid Beam uses the same widths for memory profiling and startup capture.
+The model owns one OneLA workspace and the maximum-width attention pool.
+Retiring the profiling graphs releases their additional width pools.
 
 Capture starts with the largest admitted row count (`batch_size * width`)
 and works down across both fixed and dynamic plans so native scratch grows

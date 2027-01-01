@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Borrow native GDN Prefill slots for one fixed-width CUDA Beam session."""
+"""Borrow native GDN Prefill slots for one CUDA Beam session."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ class OneLAWorkspace:
         self.device = device
         # Prefill selects the first token. The last Decode has no consumers.
         slots = max_tokens - 2
-        # One fixed-width batch advances in lockstep. Parent resolution publishes
+        # A batch advances in lockstep. Parent resolution publishes
         # [current step, writable slots] once for all layers before each forward.
         self._progress = torch.empty(2, dtype=torch.int32, device=device)
         self.written = torch.empty((slots * max_batch, width), dtype=torch.bool, device=device)
@@ -261,7 +261,7 @@ class OneLABatch:
         self._max_tokens = max_tokens
         self._groups, self._slots = _group_slots(worker, batch, requests)
         self.step = 0
-        self._pending: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._pending: torch.Tensor | None = None
 
     @cached_property
     def layers(self) -> dict[str, OneLALayer]:
@@ -284,9 +284,12 @@ class OneLABatch:
     @classmethod
     def for_capture(cls, worker: Any, active: torch.Tensor) -> OneLABatch:
         batch, width = active.shape
-        session = cls(worker, batch, width, worker._gr_onela_workspace.max_tokens, None)
+        storage: OneLAWorkspace = worker._gr_onela_workspace
+        if not 1 <= width <= storage.width:
+            raise ValueError("Invalid OneLA capture width")
+        session = cls(worker, batch, storage.width, storage.max_tokens, None)
         session._progress.zero_()
-        session._pending = (active, session.paths)
+        session._pending = active
         return session
 
     def decode_positions(self, positions: torch.Tensor) -> torch.Tensor:
@@ -337,15 +340,17 @@ class OneLABatch:
             ERROR_DISPATCH_STATE,
             progress=self._progress,
         )
-        self._pending = (active, self.paths)
+        self._pending = active
 
     def bind_layers(self) -> dict[str, OneLALayer]:
         # Warmup and capture run the same step several times. Only Python
         # forwards consume layer.pending; graph replay bypasses this hook.
         if self._pending is None:
             raise RuntimeError("OneLA Decode requires prepared inputs")
+        # Layer rows follow the compact mask, with a capacity stride between prompts.
+        pending = (self._pending, self.paths[:, : self._pending.size(1)])
         for layer in self.layers.values():
-            layer.pending = self._pending
+            layer.pending = pending
         return self.layers
 
     def check_forward(self) -> None:

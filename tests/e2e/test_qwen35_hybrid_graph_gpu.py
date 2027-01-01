@@ -23,7 +23,7 @@ pytestmark = [pytest.mark.gpu_test, pytest.mark.model_test, pytest.mark.slow, py
 
 def _graph_engine(
     model_env: str,
-    width: int,
+    width: int | tuple[int, int, int],
     sizes: list[int],
     steps: int,
     mode: str = "NONE",
@@ -42,13 +42,22 @@ def _graph_engine(
         # Bucket 256 fits two prompts but exceeds a single request's context.
         # This exercises same-bucket PIECEWISE fallback without hiding a graph.
         args.update(max_model_len=192, max_num_batched_tokens=384)
+    if isinstance(width, tuple):
+        if model_env == "VLLM_GR_QWEN35_MODEL":
+            # Exercise graph memory profiling on Dense. MoE keeps its explicit KV budget.
+            del args["kv_cache_memory_bytes"]
+            args.update(gpu_memory_utilization=0.35, enable_extensible_kv_cache=False)
+        widths, candidates, result = list(width), [width[0], 4, 4], 8
+    else:
+        widths, candidates, result = [width], [width], None
     return GRLLM(
         **args,
         attention_config={"backend": "CUSTOM"},
         gr=dict(
             constraint_mode="none",
-            beam_width=[width],
-            candidate_width=[width],
+            beam_width=widths,
+            candidate_width=candidates,
+            result_width=result,
             beam_batch_sizes=sizes,
             max_decode_steps=steps,
             prefix_policy="off",
@@ -66,7 +75,8 @@ def _check_replay(
     model_env: str,
     *,
     budgets: tuple[int, ...] = (8, 2, 6, 1, 7, 3, 8, 5, 4),
-    fallback_size: int | None = None,
+    schedule: tuple[int, int, int] | None = None,
+    fallback: tuple[int, int] | None = None,
     decode_graph_widths: list[int] | None = None,
 ) -> None:
     import torch
@@ -74,55 +84,121 @@ def _check_replay(
     from vllm_gr.sampling_params import BeamSearchParams
     from vllm_gr.v1.worker.cuda.v2 import gpu_beam_stage_runner_v2 as runner
 
-    width = 4
+    width = max(schedule) if schedule else 4
+    lengths = (31, 63, 2, 128) if schedule else (577, 2, 128, 31)
     prompts = [
         {"prompt_token_ids": list(range(start, start + length))}
-        for start, length in ((1000, 577), (2000, 2), (3000, 128), (4000, 31))
+        for start, length in zip((1000, 2000, 3000, 4000), lengths, strict=True)
     ]
-    sizes = [1, 2, 3, 4]
+    sizes = [1, 2, 4] if schedule else [1, 2, 3, 4]
     with (
-        record_decode_graphs(fallback_size) as graphs,
+        record_decode_graphs(fallback) as graphs,
         _graph_engine(
-            model_env, width, sizes, max(budgets), decode_graph_widths=decode_graph_widths
+            model_env,
+            schedule or width,
+            sizes,
+            3 if schedule else max(budgets),
+            "FULL_AND_PIECEWISE" if schedule else "NONE",
+            decode_graph_widths=decode_graph_widths,
         ) as llm,
     ):
         ready = llm.llm_engine.collective_rpc("get_gr_worker_readiness")[0]["graph"]
-        captured = {size for size in sizes if size != fallback_size}
-        assert set(graphs) == captured
+        captured = {
+            (b, w, 0)
+            for b in sizes
+            for w in (width, *(decode_graph_widths or ()))
+            if (b, w) != fallback
+        }
+        assert set(graphs) == {tuple(key) for key in ready["captured"]} == captured
         assert len({id(graph) for graph in graphs.values()}) == len(graphs)
-        assert {tuple(key) for key in ready["captured"]} == {(b, width, 0) for b in captured}
         assert ready["fallback"] == (
-            {} if fallback_size is None else {str(fallback_size): "capture_unsupported"}
+            {str(fallback[0]): "capture_unsupported"} if fallback and fallback[1] == width else {}
+        )
+        assert ready["fallback_shapes"] == (
+            {f"{fallback[0]}x{fallback[1]}": "capture_unsupported"} if fallback else {}
         )
 
-        def search(
-            size: int, budget: int, expected_graph: torch.cuda.CUDAGraph | None
-        ) -> tuple[Any, list[torch.Tensor]]:
+        def compare(
+            size: int,
+            budget: int,
+            widths: tuple[int, ...] | None = None,
+            candidates: tuple[int, ...] | None = None,
+            *,
+            capture_step: int | None = None,
+        ) -> list[Any]:
+            retained = widths or (schedule[:budget] if schedule else (width,) * budget)
             params = BeamSearchParams(
-                beam_width=width, max_tokens=budget, temperature=1.0, ignore_eos=True
+                beam_width=width,
+                max_tokens=budget,
+                temperature=1.0,
+                ignore_eos=True,
+                dynamic_beam_widths=list(widths) if widths else None,
+                per_parent_beam_widths=list(candidates) if candidates else None,
             )
-            with check_decode_replay(size, width, budget, expected_graph) as logits:
-                rows = llm.beam_search(prompts[:size], params, output_mode="full", use_tqdm=False)
-            assert len(rows) == size and all(len(row.sequences) == width for row in rows)
-            outputs = [
-                [(s.tokens, s.cum_logprob, s.finish_reason, s.stop_reason) for s in row.sequences]
-                for row in rows
-            ]
-            return outputs, logits
 
-        # Repeat the longest budget with different inputs after reusing every slot.
-        for budget in budgets:
-            prompts = prompts[1:] + prompts[:1]
-            for size in (4, 1, 3, 2):
-                actual, observed = search(size, budget, graphs.get(size))
-                # Only bypass replay. Keep the same Prefill, LM head and selection.
-                with patch.object(runner, "should_replay_decode_graph_v2", return_value=False):
-                    expected, reference = search(size, budget, None)
-                assert actual == expected, (size, budget)
-                for step, (x, y) in enumerate(zip(observed, reference, strict=True)):
-                    assert x.dtype == y.dtype and torch.equal(
-                        x.view(torch.uint8), y.view(torch.uint8)
-                    ), (size, budget, step)
+            def search(mode: str = "full") -> list[Any]:
+                rows = llm.beam_search(prompts[:size], params, output_mode=mode, use_tqdm=False)
+                assert len(rows) == size
+                outputs = []
+                for row in rows:
+                    assert len(row.sequences) == (8 if schedule else width)
+                    beams = []
+                    for seq in row.sequences:
+                        if mode == "compact":
+                            tokens = [*row.prompt_token_ids, *seq.token_ids]
+                            score = seq.cumulative_logprob
+                        else:
+                            tokens, score = seq.tokens, seq.cum_logprob
+                        beams.append((tokens, score, seq.finish_reason, seq.stop_reason))
+                    outputs.append(beams)
+                return outputs
+
+            with check_decode_replay(
+                size, retained, budget, graphs, capture_step=capture_step
+            ) as observed:
+                actual = search()
+            # Only bypass replay. Keep the same Prefill, LM head and selection.
+            with (
+                patch.object(runner, "should_replay_decode_graph_v2", return_value=False),
+                check_decode_replay(size, retained, budget, None) as reference,
+            ):
+                assert actual == search(), (size, retained)
+            for step, (x, y) in enumerate(zip(observed, reference, strict=True)):
+                assert x.dtype == y.dtype and torch.equal(
+                    x.view(torch.uint8), y.view(torch.uint8)
+                ), (size, retained, step)
+            if schedule and size == 2:
+                with check_decode_replay(size, retained, budget, graphs):
+                    assert actual == search("compact")
+            return actual
+
+        if not schedule:
+            # Repeat the longest budget with different inputs after reusing every slot.
+            for budget in budgets:
+                prompts = prompts[1:] + prompts[:1]
+                for size in (4, 1, 3, 2):
+                    compare(size, budget)
+        elif fallback:
+            compare(2, 3)  # Shrink from 20 to 8 and read history at the smaller width.
+            # A refusal for (2, 4) must not disable (2, 16) or (1, 4).
+            for size in (2, 1):
+                compare(size, 3, (4, 16, 8), (4, 4, 4))
+        else:
+            for size in (4, 1, 2, 4):
+                compare(size, 3)
+            # Capture (1, 8) with history, then reuse it from Decode 0.
+            # It has the same row count as (2, 4) but different KV and GDN views.
+            compare(1, 3, (4, 8, 8), (4, 4, 4), capture_step=1)
+            compare(1, 3, (8, 8, 8), (8, 4, 4))
+            assert graphs[1, 8, 0] is not graphs[2, 4, 0]
+            compare(2, 3, (16, 16, 16), (16, 4, 2))
+            # Grow the overflow workspace past the prewarmed K=4, then reuse
+            # it at the smaller K with the same inputs and graph objects.
+            before = compare(2, 3, (4, 16, 8), (4, 4, 6))
+            compare(2, 3, (4, 16, 8), (4, 4, 8))
+            assert compare(2, 3, (4, 16, 8), (4, 4, 6)) == before
+            compare(2, 2)
+            compare(2, 1, (16,), (16,))
 
 
 def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
@@ -159,7 +235,7 @@ def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
         assert not manager.full_capture_failures
         full_shapes = {(1, 1), (1, 2), (2, 2), (1, 128), (2, 128), (2, 256)} if full else set()
         assert set(manager.graphs) == {Desc(Mode.FULL, c, b) for b, c in full_shapes}
-        assert set(decode) == ({1, 2} if steps > 1 else set())
+        assert set(decode) == ({(1, width, 0), (2, width, 0)} if steps > 1 else set())
         wrapper = manager.breakable_cg_runner
         entries = wrapper.entries if wrapper is not None else {}
         captures = {key.num_tokens: entry.capture for key, entry in entries.items()}
@@ -207,9 +283,7 @@ def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
                     "capture_begin",
                     side_effect=AssertionError("online capture"),
                 ),
-                check_decode_replay(
-                    len(lengths), width, budget, decode.get(len(lengths))
-                ) as logits,
+                check_decode_replay(len(lengths), width, budget, decode) as logits,
                 patch.object(torch.cuda.CUDAGraph, "replay", track(torch.cuda.CUDAGraph.replay)),
                 patch.object(
                     BreakableCUDAGraphCapture, "replay", track(BreakableCUDAGraphCapture.replay)
@@ -281,12 +355,14 @@ def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
     ("model_env", "scenario"),
     [
         ("VLLM_GR_QWEN35_MODEL", "replay"),
-        ("VLLM_GR_QWEN35_MODEL", "extra_widths"),
+        ("VLLM_GR_QWEN35_MODEL", "dynamic"),
+        ("VLLM_GR_QWEN35_MODEL", "dynamic_fallback"),
         ("VLLM_GR_QWEN35_MODEL", "FULL_AND_PIECEWISE"),
         ("VLLM_GR_QWEN35_MODEL", "FULL"),
         ("VLLM_GR_QWEN35_MODEL", "PIECEWISE"),
         ("VLLM_GR_QWEN35_MODEL", "prefill_only"),
         ("VLLM_GR_QWEN35_MOE_MODEL", "replay"),
+        ("VLLM_GR_QWEN35_MOE_MODEL", "dynamic"),
         ("VLLM_GR_QWEN35_MOE_MODEL", "FULL_AND_PIECEWISE"),
         ("VLLM_GR_QWEN35_MODEL", "zero_history_fallback"),
     ],
@@ -316,12 +392,16 @@ if __name__ == "__main__":
             _check_prefill_replay(sys.argv[1], "FULL_AND_PIECEWISE", steps=1)
         else:
             _check_prefill_replay(sys.argv[1], sys.argv[2])
-    elif sys.argv[2] == "extra_widths":
-        # A shared deployment config may request widths for dynamic Beam.
-        # Hybrid startup must still publish only the fixed-width graphs.
-        _check_replay(sys.argv[1], budgets=(3,), decode_graph_widths=[2])
+    elif sys.argv[2] in ("dynamic", "dynamic_fallback"):
+        os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"
+        if sys.argv[2] == "dynamic":
+            _check_replay(sys.argv[1], schedule=(4, 16, 8), decode_graph_widths=[4])
+        else:
+            _check_replay(
+                sys.argv[1], schedule=(20, 8, 16), decode_graph_widths=[4, 8, 16], fallback=(2, 4)
+            )
     elif sys.argv[2] == "zero_history_fallback":
         # The two-token deployment has no history storage, even at capture.
-        _check_replay(sys.argv[1], budgets=(2, 1, 2), fallback_size=2)
+        _check_replay(sys.argv[1], budgets=(2, 1, 2), fallback=(2, 4))
     else:
         raise ValueError(f"Unknown scenario: {sys.argv[2]}")

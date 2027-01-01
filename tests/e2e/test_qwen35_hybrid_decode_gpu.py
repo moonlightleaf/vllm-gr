@@ -123,13 +123,29 @@ def _run_decode(model_env: str, max_decode_steps: int) -> None:
         for i, row in enumerate(prefix_blocks):
             offset = i * owner.inputs.max_blocks
             assert tuple(blocks[offset : offset + len(row)]) == row
+        rows = owner.input_ids.numel()
+        meta.num_actual_tokens = rows
+        meta.non_spec_state_indices_tensor = torch.arange(
+            1, rows + 1, dtype=torch.int32, device="cuda"
+        )
         if steps == 0:
             # Each child begins with the state of its own prompt. Slot zero is unused.
-            indices = torch.arange(size, device="cuda").repeat_interleave(width)
+            indices = torch.arange(size, device="cuda").repeat_interleave(rows // size)
             source = prompt
+            if owner.dynamic is not None:
+                meta.roots = owner.input_ids.view(size, -1).clone()
         else:
-            parents = owner.beam.state.history_parent_ids[:size, steps].long()
-            offsets = torch.arange(size, device="cuda")[:, None] * width
+            if owner.dynamic is not None:
+                # Infer parents from first tokens independently of OneLA's parent table.
+                first = owner.dynamic.state.sequence[:, :, 0]
+                matches = first[:, :, None] == meta.roots[:, None, :]
+                assert torch.all(matches.sum(-1) == 1)
+                parents = matches.int().argmax(-1)
+                previous_width = meta.roots.size(1)
+            else:
+                parents = owner.beam.state.history_parent_ids[:size, steps].long()
+                previous_width = width
+            offsets = torch.arange(size, device="cuda")[:, None] * previous_width
             indices = (offsets + parents + 1).flatten()
             source = private
         indices = torch.nn.functional.pad(indices, (1, 0))
@@ -139,7 +155,7 @@ def _run_decode(model_env: str, max_decode_steps: int) -> None:
         if max_decode_steps == 3:
             # Compare every vocabulary column before selection reuses the buffer.
             assert logits is not None and logits.shape == (
-                size * width,
+                rows,
                 hooks.worker.model_config.get_vocab_size(),
             )
             step_logits.append(logits.clone())
@@ -171,7 +187,11 @@ def _run_decode(model_env: str, max_decode_steps: int) -> None:
         block = _full_attention_block_size(llm)
 
         def search(
-            lengths: tuple[int, ...], budget: int, *, native_only: bool = False
+            lengths: tuple[int, ...],
+            budget: int,
+            *,
+            schedule: list[int] | None = None,
+            native_only: bool = False,
         ) -> list[list[tuple[list[int], float]]]:
             nonlocal steps
             steps = 0
@@ -179,14 +199,14 @@ def _run_decode(model_env: str, max_decode_steps: int) -> None:
             prompt.clear()
             prefix_blocks.clear()
             step_logits.clear()
-            rows = len(lengths) * width
-            meta.num_actual_tokens = rows
-            meta.non_spec_state_indices_tensor = torch.arange(
-                1, rows + 1, dtype=torch.int32, device="cuda"
-            )
             prompts = [list(range(i * 1000, i * 1000 + n)) for i, n in enumerate(lengths)]
             params = BeamSearchParams(
-                beam_width=width, max_tokens=budget, ignore_eos=True, temperature=1.0
+                beam_width=width,
+                max_tokens=budget,
+                ignore_eos=True,
+                temperature=1.0,
+                dynamic_beam_widths=schedule,
+                per_parent_beam_widths=[schedule[0], 4, 4] if schedule else None,
             )
             with (
                 patch.object(CudaStageHooksV2, "prefill_logits", snapshot),
@@ -202,7 +222,7 @@ def _run_decode(model_env: str, max_decode_steps: int) -> None:
             assert steps == budget - 1 and bool(prompt) == (budget > 1)
             outputs = []
             for result, ids in zip(results, prompts, strict=True):
-                assert len(result.sequences) == width
+                assert len(result.sequences) == (schedule[-1] if schedule else width)
                 assert all(
                     s.tokens[:-budget] == ids and len(s.tokens) == len(ids) + budget
                     for s in result.sequences
@@ -212,16 +232,18 @@ def _run_decode(model_env: str, max_decode_steps: int) -> None:
 
         if max_decode_steps == 3:
             # The short suffix path depends on pool capacity, not just max_tokens.
-            for lengths in (
-                (block - 1,),
-                (block,),
-                (block + 1,),
-                (block + 1, 1),
-                (block + 1, 1, block - 1, block),
+            for lengths, schedule in (
+                ((block - 1,), None),
+                ((block,), None),
+                ((block + 1,), None),
+                ((block + 1, 1), None),
+                ((block + 1, 1, block - 1, block), None),
+                ((block + 1, 1), [4, 16, 8]),
+                ((1, block - 1), [20, 8, 16]),
             ):
-                actual = search(lengths, 3)
+                actual = search(lengths, 3, schedule=schedule)
                 actual_logits = tuple(step_logits)
-                assert actual == search(lengths, 3, native_only=True), lengths
+                assert actual == search(lengths, 3, schedule=schedule, native_only=True), lengths
                 for observed, expected in zip(actual_logits, step_logits, strict=True):
                     assert torch.equal(observed.view(torch.uint8), expected.view(torch.uint8))
         else:

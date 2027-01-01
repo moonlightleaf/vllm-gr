@@ -257,6 +257,10 @@ def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() ->
     stage.user_kv_cached_tokens = None
     output.scheduled_new_reqs, stage.request_ids = batch
     owner.onela = OneLABatch.from_prefill(worker, output, stage)
+    context = SimpleNamespace(
+        registry=SimpleNamespace(num_active_sessions=0), _beam_width_pools={2: [object()]}
+    )
+    worker._gr_hybrid_beam_context = context
     old = owner.onela.layers["gdn"]
     graph = worker._beam_decode_graph
     with pytest.raises(RuntimeError, match="drain"):
@@ -270,6 +274,8 @@ def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() ->
     graph.clear.assert_called_once_with()
     assert worker._beam_decode_graph is None
     assert not hasattr(worker, "_gr_gpu_stage_runner")
+    assert worker._gr_hybrid_beam_context is context
+    assert not context._beam_width_pools
     assert worker._gr_onela_workspace is storage
     request.block_ids = ([2], [2])
     current = OneLABatch(worker, 1, 4, 2, [request]).layers["gdn"]

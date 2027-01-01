@@ -8,7 +8,7 @@ from typing import Any
 import torch
 from vllm.triton_utils import triton
 
-from vllm_gr.ops.cuda.gr_decode_inputs import bind_single_decode
+from vllm_gr.ops.cuda.gr_decode_inputs import bind_decode
 from vllm_gr.v1.attention.backends.beam_attn_metadata_layout import (
     build_async_batch_layout,
 )
@@ -185,19 +185,18 @@ def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
         raise ValueError("Asynchronous scheduling device binding requires Decode metadata")
     width = prepared.batch_view.input_width
     prefix = owner.prefixes
+    batch = len(bindings)
     if (
-        len(bindings) == 1
-        and state.input_ids.is_cuda
-        and width == state.beam_width
-        and width <= 1024
-        and prefix.shape[0] == width
+        state.input_ids.is_cuda
+        and 1 <= width <= state.beam_width
+        and prefix.shape[0] == batch * width
         and prefix.shape[1] <= 16
         and prefix.stride(1) == state.sequence.stride(2) == 1
         and owner.execution_mask.is_contiguous()
         and owner.input_ids.is_contiguous()
         and owner.positions.is_contiguous()
     ):
-        bind_single_decode[(1,)](
+        bind_decode[(1,)](
             rows,
             state.is_initialized,
             state.is_finished,
@@ -216,22 +215,24 @@ def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
             owner.metadata.suffix_seqlens_kv_device,
             owner.metadata.suffix_cu_seqlens_k_device,
             step,
-            ERROR_DISPATCH_STATE,
+            batch,
             width,
-            triton.next_power_of_2(width),
+            ERROR_DISPATCH_STATE,
+            state.beam_width,
+            triton.next_power_of_2(state.max_batch_size),
+            min(128, triton.next_power_of_2(state.beam_width)),
             state.sequence.stride(0),
             state.sequence.stride(1),
             state.sequence.shape[2],
             prefix.stride(0),
             prefix.shape[1],
-            num_warps=1,
         )
         return
     _bind_device_inputs_torch(owner, width, step)
 
 
 def _bind_device_inputs_torch(owner: Any, width: int, step: int) -> None:
-    """General batched path, including variable beam widths and long prefixes."""
+    """Reference path for long prefixes and unsupported layouts."""
     state = owner.beam.state
     rows = owner.state_rows
     initialized, finished = state.is_initialized[rows], state.is_finished[rows]

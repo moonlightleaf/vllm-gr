@@ -51,7 +51,25 @@ class VendorPrefillRunner:
         self.buckets = buckets
 
 
-class VendorPlatform(GRPlatform):
+class VendorUserKVPolicy:
+    def validate_beam_params(self, params):
+        if params.dynamic_beam_widths is not None:
+            raise ValueError("vendor requires a fixed Beam width")
+
+    def validate_prefill(self, query_tokens, kv_tokens):
+        if kv_tokens > 16:
+            raise ValueError("vendor KV limit exceeded")
+
+
+class VendorHooks:
+    def get_v1_prefill_graph_runner_cls(self):
+        return VendorPrefillRunner
+
+    def get_user_kv_admission_policy(self, executor):
+        return VendorUserKVPolicy()
+
+
+class VendorPlatform(VendorHooks, GRPlatform):
     from vllm.platforms.interface import Platform as native_platform_type
     backend_id = "vendor"
 
@@ -82,9 +100,6 @@ class VendorPlatform(GRPlatform):
         fields["max_decode_rows"] = 16
         return BeamLimits(**fields)
 
-    def get_v1_prefill_graph_runner_cls(self):
-        return VendorPrefillRunner
-
 
 def probe():
     from vllm.platforms import current_platform as native
@@ -105,13 +120,10 @@ def alternate():
     )
     (package / "cuda.py").write_text(
         """from vllm_gr.platforms.cuda.platform import CudaGRPlatform
-from . import VendorPrefillRunner
+from . import VendorHooks
 
-class VendorCudaPlatform(CudaGRPlatform):
+class VendorCudaPlatform(VendorHooks, CudaGRPlatform):
     backend_id = "vendor_cuda"
-
-    def get_v1_prefill_graph_runner_cls(self):
-        return VendorPrefillRunner
 """
     )
     (package / "worker.py").write_text(
@@ -734,15 +746,20 @@ def test_external_cuda_subclass_reuses_builtin_worker_and_tracks_wheel_version(
 
 
 @pytest.mark.parametrize("reuse_cuda", ["0", "1"])  # type: ignore[misc]
-def test_installed_plugin_prefill_hook_dispatch(platform_wheel: Path, reuse_cuda: str) -> None:
+def test_installed_plugin_hook_dispatch(platform_wheel: Path, reuse_cuda: str) -> None:
     _run_platform_check(
         platform_wheel,
         """
+        import os
         from types import SimpleNamespace
+        import pytest
         import vllm.platforms
+        from msgspec.structs import replace
+        from tests.helpers.beam_requests import make_batch_request
         from tests.helpers.native_platform import native_platform
         from gr_plugin_fixture import VendorPrefillRunner
         from vllm_gr.platforms import get_current_gr_platform
+        from vllm_gr.platforms.interface import GRPlatform
         from vllm_gr.v1.worker.prefill_graph_runner import (
             BeamPrefillGraphRunner, get_active_v1_prefill_graph_runner_cls,
             get_prefill_graph_runner,
@@ -751,6 +768,8 @@ def test_installed_plugin_prefill_hook_dispatch(platform_wheel: Path, reuse_cuda
         vllm.platforms.current_platform = native_platform("CUDA", "cuda")
         selected = get_current_gr_platform()
         assert selected.plugin_distribution == "gr-test-vendor-platform"
+        reuse_cuda = os.environ["GR_TEST_CUDA_REUSE"] == "1"
+        assert selected.backend_id == ("vendor_cuda" if reuse_cuda else "vendor")
         assert get_active_v1_prefill_graph_runner_cls() is VendorPrefillRunner
         runner = SimpleNamespace()
         prefill = BeamPrefillGraphRunner(runner, buckets=[512])
@@ -759,6 +778,17 @@ def test_installed_plugin_prefill_hook_dispatch(platform_wheel: Path, reuse_cuda
         cached = get_prefill_graph_runner(runner)
         assert type(cached) is VendorPrefillRunner
         assert get_prefill_graph_runner(runner) is cached
+
+        base_hook = GRPlatform.get_user_kv_admission_policy
+        assert type(selected).get_user_kv_admission_policy is not base_hook
+        policy = selected.get_user_kv_admission_policy(SimpleNamespace())
+        params = make_batch_request().beam_params
+        policy.validate_beam_params(params)
+        policy.validate_prefill(8, 16)
+        with pytest.raises(ValueError, match="vendor requires a fixed Beam width"):
+            policy.validate_beam_params(replace(params, dynamic_beam_widths=(4, 2, 4)))
+        with pytest.raises(ValueError, match="vendor KV limit exceeded"):
+            policy.validate_prefill(8, 17)
         """,
         GR_TEST_CUDA_REUSE=reuse_cuda,
     )

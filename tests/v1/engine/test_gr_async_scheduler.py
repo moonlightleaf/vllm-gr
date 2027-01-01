@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from dataclasses import asdict, replace
 from types import MethodType, SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import msgspec
 import numpy as np
@@ -45,7 +45,7 @@ from tests.helpers.qwen35_kv import (
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import UserKVConfig
 from vllm_gr.config.parser import resolve_startup_config
-from vllm_gr.platforms.npu.user_kv import AscendUserKVGraphPolicy
+from vllm_gr.platforms.npu.user_kv import AscendUserKVAdmissionPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.admission import get_local_beam_limits
 from vllm_gr.v1.beam.batch_contracts import (
@@ -421,8 +421,11 @@ def test_hybrid_decode_reserves_lookahead_and_holds_all_groups_until_abort_drain
     assert scheduler.is_gr_session_retired(session.session_id)
 
 
-def _submit_hybrid_prefill(scheduler, operation, prompt, history, uid="a", max_tokens=3):
+def _submit_hybrid_prefill(scheduler, operation, prompt, history, uid="a", max_tokens=3, **widths):
     batch = make_batch_request(max_tokens, prompt_token_ids=prompt)
+    if widths:
+        params = msgspec.structs.replace(batch.beam_params, **widths)
+        batch = msgspec.structs.replace(batch, beam_params=params)
     request = batch.items[0].request
     ref = UserKVRef(uid, "v1", len(history), history_token_digest(history), operation)
     request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
@@ -480,22 +483,9 @@ def _finish_hybrid_request(scheduler, session, native):
 def test_hybrid_user_kv_saves_and_resumes_states_with_attention_pages(
     full_attention_group_id: int,
 ) -> None:
-    scheduler = _hybrid_scheduler(
-        moe=False,
-        full_attention_group_id=full_attention_group_id,
-        max_steps=3,
-        num_blocks=20,
-        user_kv=True,
-    )
-    scheduler.max_num_scheduled_tokens = 4096
+    scheduler, cache = _hybrid_user_kv(20, full_attention_group_id=full_attention_group_id)
     manager = scheduler.kv_cache_manager
     pool = manager.block_pool
-    engine = SimpleNamespace(
-        scheduler=scheduler,
-        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
-    )
-    init_user_kv_cache(engine, GRConfig.from_vllm_config(scheduler.vllm_config))
-    cache = scheduler._gr_user_kv_cache
     history = list(range(100, 130))
     prompt = [*history, *range(10)]
     state_groups = [i for i in range(3) if i != full_attention_group_id]
@@ -536,16 +526,9 @@ def test_hybrid_user_kv_saves_and_resumes_states_with_attention_pages(
 
 @pytest.mark.l1
 def test_hybrid_user_kv_releases_unpublished_states_and_skips_one_token_suffix() -> None:
-    scheduler = _hybrid_scheduler(moe=False, max_steps=3, num_blocks=20, user_kv=True)
-    scheduler.max_num_scheduled_tokens = 4096
+    scheduler, cache = _hybrid_user_kv(20)
     manager = scheduler.kv_cache_manager
     pool = manager.block_pool
-    engine = SimpleNamespace(
-        scheduler=scheduler,
-        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
-    )
-    init_user_kv_cache(engine, GRConfig.from_vllm_config(scheduler.vllm_config))
-    cache = scheduler._gr_user_kv_cache
     history = list(range(24))
 
     session, native, _ = _allocate_hybrid_prefill(scheduler, "populate", [*history, 1, 2], history)
@@ -571,23 +554,39 @@ def test_hybrid_user_kv_releases_unpublished_states_and_skips_one_token_suffix()
         _allocate_hybrid_prefill(scheduler, "populate", list(range(7)), list(range(7)))
 
 
-def _hybrid_user_kv(num_blocks, *, max_blocks=8, max_model_len=256, checkpoint_alignment=8):
+def _init_hybrid_user_kv(scheduler, *, max_blocks: int | None = None) -> None:
+    engine = SimpleNamespace(
+        scheduler=scheduler,
+        model_executor=Mock(),
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
+    )
+    config = GRConfig.from_vllm_config(scheduler.vllm_config)
+    if max_blocks is not None:
+        config = replace(config, user_kv=replace(config.user_kv, max_blocks=max_blocks))
+    with patch("vllm_gr.platforms.get_current_gr_platform", return_value=test_platform("cuda")):
+        init_user_kv_cache(engine, config)
+    engine.model_executor.collective_rpc.assert_not_called()
+
+
+def _hybrid_user_kv(
+    num_blocks,
+    *,
+    max_blocks=8,
+    max_model_len=256,
+    checkpoint_alignment=8,
+    full_attention_group_id=1,
+):
     scheduler = _hybrid_scheduler(
         moe=False,
         max_steps=3,
         num_blocks=num_blocks,
+        full_attention_group_id=full_attention_group_id,
         user_kv=True,
         checkpoint_alignment=checkpoint_alignment,
     )
     scheduler.max_num_scheduled_tokens = 4096
     scheduler.kv_cache_manager.max_model_len = max_model_len
-    engine = SimpleNamespace(
-        scheduler=scheduler,
-        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
-    )
-    config = GRConfig.from_vllm_config(scheduler.vllm_config)
-    config = replace(config, user_kv=replace(config.user_kv, max_blocks=max_blocks))
-    init_user_kv_cache(engine, config)
+    _init_hybrid_user_kv(scheduler, max_blocks=max_blocks)
     return scheduler, scheduler._gr_user_kv_cache
 
 
@@ -632,6 +631,28 @@ def test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch(exports: Any) -
 
 
 @pytest.mark.l1
+def test_hybrid_user_kv_reuses_a_fixed_history_with_dynamic_widths() -> None:
+    scheduler, cache = _hybrid_user_kv(20)
+    history = list(range(24))
+    _save_hybrid_history(scheduler, [*history, 1], history)
+    manager = scheduler.kv_cache_manager
+    free = manager.block_pool.get_num_free_blocks()
+    session, native, computed = _allocate_hybrid_prefill(
+        scheduler,
+        "reuse",
+        [*history, 2, 3],
+        history,
+        dynamic_beam_widths=(4, 2, 4),
+        per_parent_beam_widths=(4, 1, 2),
+    )
+    assert computed == len(history)
+    manager.block_pool.free_blocks(manager.take_kv_cache_block_copies()[1])
+    _finish_hybrid_request(scheduler, session, native)
+    assert manager.block_pool.get_num_free_blocks() == free
+    assert cache.evict_idle()
+
+
+@pytest.mark.l1
 def test_hybrid_user_kv_startup_requires_room_for_one_history() -> None:
     # States are saved every 8 tokens. One history takes 1 attention page and 2 states.
     with pytest.raises(ValueError, match="needs 3 blocks"):
@@ -653,16 +674,12 @@ def test_hybrid_user_kv_startup_leaves_no_native_requests(num_blocks: int) -> No
     scheduler = _hybrid_scheduler(
         moe=False, user_kv=True, num_blocks=num_blocks, checkpoint_alignment=80
     )
-    engine = SimpleNamespace(
-        scheduler=scheduler,
-        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
-    )
     with (
         pytest.raises(ValueError, match="needs 10 native KV blocks")
         if num_blocks == 10
         else nullcontext()
     ):
-        init_user_kv_cache(engine, GRConfig.from_vllm_config(scheduler.vllm_config))
+        _init_hybrid_user_kv(scheduler)
     manager = scheduler.kv_cache_manager
     assert all(not group.req_to_blocks for group in manager.coordinator.single_type_managers)
     assert manager.block_pool.get_num_free_blocks() == num_blocks - 1
@@ -682,12 +699,8 @@ def test_hybrid_user_kv_startup_cleans_up_after_estimator_failure() -> None:
         return count
 
     coordinator.get_num_blocks_to_allocate = fail_on_reuse
-    engine = SimpleNamespace(
-        scheduler=scheduler,
-        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
-    )
     with pytest.raises(RuntimeError, match="reuse probe failed"):
-        init_user_kv_cache(engine, GRConfig.from_vllm_config(scheduler.vllm_config))
+        _init_hybrid_user_kv(scheduler)
     assert all(not group.req_to_blocks for group in coordinator.single_type_managers)
     assert manager.block_pool.get_num_free_blocks() == 19
     assert not hasattr(scheduler, "_gr_user_kv_cache")
@@ -2244,6 +2257,30 @@ def test_native_kv_dispatch_lease_survives_abort_until_receipt() -> None:
 
 
 @pytest.mark.l1
+def test_ascend_user_kv_requires_fixed_widths_and_a_single_request_capture() -> None:
+    scheduler = _scheduler()
+    policy = AscendUserKVAdmissionPolicy({1: 3}, frozenset({4}))
+    scheduler._gr_user_kv_cache = UserKVCache(Mock(), UserKVConfig(True, "test", 1, 1), 2, policy)
+    batch = make_batch_request()
+    ref = UserKVRef("a", "v1", 3, history_token_digest([1, 2, 3]), "reuse")
+    batch.items[0].request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
+
+    for field in ("dynamic_beam_widths", "per_parent_beam_widths"):
+        params = msgspec.structs.replace(batch.beam_params, **{field: (4, 2, 4)})
+        with pytest.raises(GRAdmissionError, match="fixed Beam width"):
+            add_gr_session(scheduler, msgspec.structs.replace(batch, beam_params=params))
+
+    params = msgspec.structs.replace(batch.beam_params, beam_width=8)
+    with pytest.raises(GRAdmissionError, match="captured xllm"):
+        add_gr_session(scheduler, msgspec.structs.replace(batch, beam_params=params))
+
+    params = msgspec.structs.replace(
+        batch.beam_params, dynamic_beam_widths=(4, 4, 4), per_parent_beam_widths=(4, 4, 4)
+    )
+    add_gr_session(scheduler, msgspec.structs.replace(batch, beam_params=params))
+
+
+@pytest.mark.l1
 def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
     pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=2)
     history, tail = pool.get_new_blocks(2)
@@ -2268,7 +2305,7 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
         prefix_cache_lookup_enabled=Mock(return_value=False),
     )
     prefill_bounds = {1: 3, 3: 3}
-    policy = AscendUserKVGraphPolicy(prefill_bounds, frozenset({4}))
+    policy = AscendUserKVAdmissionPolicy(prefill_bounds, frozenset({4}))
     cache = UserKVCache(manager, UserKVConfig(True, "test", 1, 1), 2, policy)
     digest = history_token_digest([1, 2, 3])
     populate = UserKVRef("a", "v1", 3, digest, "populate")
@@ -2283,7 +2320,7 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
     with pytest.raises(GRAdmissionError, match="requires opt-in"):
         add_gr_session(scheduler, batch)
     scheduler._gr_user_kv_cache = cache
-    state = cache.admit(request, populate.to_wire(), 4)
+    state = cache.admit(request, populate.to_wire())
     cache.plan_prefill(state, 3)
     cache.stage(state, request.request_id, (history.block_id, tail.block_id))
     pool.free_blocks((history, tail))
@@ -2435,11 +2472,11 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
         prefix_cache_lookup_enabled=lambda _: False,
     )
     bounds = {2: 4, 4: 4}
-    policy = AscendUserKVGraphPolicy(bounds, frozenset({4}))
+    policy = AscendUserKVAdmissionPolicy(bounds, frozenset({4}))
     cache = UserKVCache(manager, UserKVConfig(True, "test", 1, 2), 2, policy)
     digest = history_token_digest([1, 2, 3, 4])
     populate = UserKVRef("a", "v1", 4, digest, "populate")
-    published = cache.admit(request, populate.to_wire(), 4)
+    published = cache.admit(request, populate.to_wire())
     cache.plan_prefill(published, 4)
     cache.stage(published, request.request_id, tuple(block.block_id for block in history))
     pool.free_blocks(tables.pop(request.request_id))
@@ -2616,13 +2653,13 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
         watermark_blocks=0,
         prefix_cache_lookup_enabled=lambda _: False,
     )
-    policy = AscendUserKVGraphPolicy({1: 3, 3: 3}, frozenset({4}))
+    policy = AscendUserKVAdmissionPolicy({1: 3, 3: 3}, frozenset({4}))
     cache = UserKVCache(manager, UserKVConfig(True, "test", 1, 2), 2, policy)
     batch = make_batch_request()
     request = batch.items[0].request
     digest = history_token_digest([1, 2])
     old_ref = UserKVRef("a", "v1", 2, digest, "populate")
-    old = cache.admit(request, old_ref.to_wire(), 4)
+    old = cache.admit(request, old_ref.to_wire())
     cache.plan_prefill(old, 3)
     cache.stage(old, request.request_id, (previous.block_id,))
     pool.free_blocks((previous,))
@@ -2713,7 +2750,7 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     assert (previous.ref_cnt, staged.ref_cnt, tail.ref_cnt) == (1, 0, 0)
     for version, expected in (("v1", [previous]), ("v2", [])):
         reuse = UserKVRef("a", version, 2, digest, "reuse")
-        query = cache.admit(request, reuse.to_wire(), 4)
+        query = cache.admit(request, reuse.to_wire())
         cache.plan_prefill(query, 3)
         assert cache.computed_blocks(query)[0].blocks == (expected,)
 

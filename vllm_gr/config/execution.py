@@ -37,6 +37,11 @@ def validate_gr_execution_config(
 
 def validate_user_kv_startup(config: VllmConfig, platform: GRPlatform) -> None:
     """Check static User KV requirements before native Worker startup."""
+    # A vendor subclass could otherwise inherit a built-in policy and bypass its own checks.
+    if hasattr(type(platform), "get_user_kv_graph_policy"):
+        raise ValueError(
+            "Replace get_user_kv_graph_policy with get_user_kv_admission_policy for User KV"
+        )
     if getattr(getattr(config, "model_config", None), "is_hybrid", False):
         platform.validate_hybrid_user_kv_startup(config)
     else:
@@ -70,16 +75,10 @@ def _validate_hybrid_config(config: Any, execution_mode: BeamExecutionMode) -> N
     if mode is ConstraintMode.TABLE:
         if gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
             raise ValueError("Hybrid Beam constraint tables require max_decode_steps=3")
-        widths = (gr.beam_max_width,) * CONSTRAINT_TABLE_MAX_DECODE_STEPS
-    elif mode is ConstraintMode.NONE:
-        widths = (gr.beam_max_width,)
-    else:
+    elif mode is not ConstraintMode.NONE:
         raise ValueError("Hybrid Beam requires constraint_mode='none' or 'table'")
-    if deployment.beam_width != widths or deployment.candidate_width != widths:
-        raise ValueError(
-            "Hybrid Beam requires fixed candidate_width=beam_width "
-            "with three entries for a constraint table or one for unconstrained search"
-        )
+    if deployment.beam_width is None:
+        raise ValueError("Hybrid Beam requires gr.beam_width and gr.candidate_width")
     if deployment.prefix_policy != "off":
         raise ValueError("Hybrid Beam does not support prefix caching with prefix_policy")
     if gr.user_kv.enabled:

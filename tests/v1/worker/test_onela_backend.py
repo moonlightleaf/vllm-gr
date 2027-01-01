@@ -175,6 +175,18 @@ def test_prefill_binds_each_gdn_group_in_logical_batch_order(
         beam_params=SimpleNamespace(beam_width=3, max_tokens=3),
         user_kv_cached_tokens=None,
     )
+    # Startup and a live step bind the same capacity-strided path prefix.
+    active = torch.zeros(size, 2, dtype=torch.bool)
+    for bad_mask in (active[:, :0], active.new_empty(size, 4)):
+        with pytest.raises(ValueError, match="OneLA capture width"):
+            OneLABatch.for_capture(worker, bad_mask)
+    capture = OneLABatch.for_capture(worker, active)
+    assert not storage.progress.any()
+    assert not storage.prompt_slots[: 2 * size].any()
+    captured = capture.bind_layers()["1"].pending
+    assert captured is not None and captured[0] is active
+    capture.finish()
+
     batch = OneLABatch.from_prefill(worker, output, stage)
     upload.assert_called_once()
     table = upload.call_args.kwargs["out"]
@@ -192,6 +204,21 @@ def test_prefill_binds_each_gdn_group_in_logical_batch_order(
         conv, ssm = native[name].kv_cache
         assert layer.state.data_ptr() == ssm.data_ptr()
         assert layer.conv.data_ptr() == conv.data_ptr()
+
+    resolve = Mock()
+    monkeypatch.setattr("vllm_gr.v1.worker.cuda.onela_backend.resolve_onela_parents", resolve)
+    state = SimpleNamespace(
+        history_parent_ids=torch.empty(size, 3, 3, dtype=torch.int32),
+        error_code=torch.zeros(size, dtype=torch.int32),
+    )
+    batch.prepare(state, active, 0)
+    assert resolve.call_args.args[3] is batch.paths
+    pending = batch.bind_layers()["1"].pending
+    assert pending is not None and pending[0] is active
+    for paths in (captured[1], pending[1]):
+        assert paths.shape == (size, 2, storage.max_tokens - 2)
+        assert paths.stride() == batch.paths.stride()
+        assert paths.data_ptr() == batch.paths.data_ptr()
 
     for bad in ([0], [10], [], [8, 9]):
         a.block_ids = ([5], [3, 4], bad)

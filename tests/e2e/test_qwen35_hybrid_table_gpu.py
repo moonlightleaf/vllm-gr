@@ -25,17 +25,20 @@ _MODEL_ENV = "VLLM_GR_QWEN35_MODEL"
 _LEVEL_TOKENS = (range(15, 35), range(15, 19), range(19, 23))
 
 
-def _table_reference(logits: list[torch.Tensor], width: int) -> list[tuple[tuple[int, ...], float]]:
+def _table_reference(
+    logits: list[torch.Tensor], widths: tuple[int, ...], candidates: tuple[int, ...]
+) -> list[tuple[tuple[int, ...], float]]:
     import torch
 
     beams: list[tuple[tuple[int, ...], float]] = [((), 0.0)]
-    for step, (scores, allowed) in enumerate(zip(logits, _LEVEL_TOKENS, strict=True), start=1):
+    stages = zip(logits, _LEVEL_TOKENS, widths, candidates, strict=True)
+    for step, (scores, allowed, width, top_k) in enumerate(stages, start=1):
         assert scores.shape == (len(beams), 20)
         assert scores.dtype == torch.float32
         scores = scores.cpu()
         # Rank legal children by raw logit and table order before normalization can round ties.
         columns = [token - 15 for token in allowed]
-        ranks = scores[:, columns].argsort(descending=True, stable=True)[:, :width]
+        ranks = scores[:, columns].argsort(descending=True, stable=True)[:, :top_k]
         logprobs = scores.log_softmax(-1)  # Include all 20 projected tokens.
         children = []
         for i, (path, score) in enumerate(beams):
@@ -44,7 +47,7 @@ def _table_reference(logits: list[torch.Tensor], width: int) -> list[tuple[tuple
             for index in ranks[i].tolist():
                 token = allowed[index]
                 children.append((i, path + (token,), cumulative[token - 15]))
-        # Equal cumulative scores retain parent order, then per-parent candidate rank.
+        # The fixed selector breaks ties by parent, then per-parent rank.
         selected = sorted(children, key=lambda child: -child[2])[:width]
         if step < len(_LEVEL_TOKENS):
             # The next forward groups rows by parent, keeping score order within each group.
@@ -75,7 +78,6 @@ def _check_table(work: Path, graph: bool) -> None:
     artifact = work / "table.safetensors"
     checksum = save_constraint_table_artifact(table, artifact)
     width = 4
-    params = BeamSearchParams(beam_width=width, max_tokens=3, temperature=1.0, ignore_eos=True)
     prompts = ([4, 5], [7], [9, 8, 7], [6, 5, 4, 3])
     mixed = tuple(
         list(range(start, start + length))
@@ -107,12 +109,14 @@ def _check_table(work: Path, graph: bool) -> None:
                 prefix_policy="off",
                 prefill_graph_enabled=False,
                 beam_graph_enabled=graph,
+                decode_graph_widths=[2],
                 worker_decision=True,
                 dense_prefill="off",
             ),
         ) as llm,
     ):
-        assert set(graphs) == ({1, 2, 4} if graph else set())
+        shapes = {(b, w, 0) for b in (1, 2, 4) for w in (2, width)}
+        assert set(graphs) == (shapes if graph else set())
         # Batching the two-token prompt with the 577-token prompt can change SID
         # rankings. Check every prompt against the logits from its own batch.
         mixed_batches = [
@@ -120,9 +124,12 @@ def _check_table(work: Path, graph: bool) -> None:
             for size in (1, 2, 4)
             for start in range(0, len(mixed), size)
         ]
-        for batch in (prompts[:1], prompts, prompts[:2], *mixed_batches):
+
+        def check(batch: tuple[list[int], ...], params: BeamSearchParams) -> None:
             size = len(batch)
-            with check_decode_replay(size, width, params.max_tokens, graphs.get(size)) as logits:
+            widths = tuple(params.dynamic_beam_widths or [width] * 3)
+            candidates = tuple(params.per_parent_beam_widths or [width] * 3)
+            with check_decode_replay(size, widths, params.max_tokens, graphs) as logits:
                 outputs = llm.beam_search(
                     [{"prompt_token_ids": ids} for ids in batch],
                     params,
@@ -133,7 +140,8 @@ def _check_table(work: Path, graph: bool) -> None:
             steps = [scores.unflatten(0, (size, -1)) for scores in logits]
             assert len(outputs) == size
             for i, output in enumerate(outputs):
-                beams = _table_reference([step[i] for step in steps], width)
+                beams = _table_reference([step[i] for step in steps], widths, candidates)
+                beams = beams[: params.result_width]
                 assert [tuple(s.tokens) for s in output.sequences] == [
                     (*batch[i], *path) for path, _ in beams
                 ]
@@ -144,6 +152,22 @@ def _check_table(work: Path, graph: bool) -> None:
                 assert [s.cum_logprob for s in output.sequences] == pytest.approx(
                     [score for _, score in beams], abs=1e-5
                 )
+
+        fixed = BeamSearchParams(beam_width=width, max_tokens=3, temperature=1.0, ignore_eos=True)
+        for batch in (prompts[:1], prompts, prompts[:2], *mixed_batches):
+            check(batch, fixed)
+        check(
+            mixed,
+            BeamSearchParams(
+                beam_width=width,
+                max_tokens=3,
+                temperature=1.0,
+                ignore_eos=True,
+                dynamic_beam_widths=[4, 2, 4],
+                per_parent_beam_widths=[4, 2, 2],
+                result_width=3,
+            ),
+        )
 
 
 @pytest.mark.parametrize("graph", [False, True])  # type: ignore[misc]

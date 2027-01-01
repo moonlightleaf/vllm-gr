@@ -16,19 +16,11 @@ from vllm_gr.v1.beam.dynamic_width import DynamicBeamState, prune_stage_pools
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 
 
-def uses_dynamic_beam(params: Any) -> bool:
-    """Only search geometry requires dynamic state; output limits do not."""
-    widths = params.dynamic_beam_widths
-    return getattr(params, "per_parent_beam_widths", None) is not None or (
-        widths is not None and any(w != params.beam_width for w in widths)
-    )
-
-
 class GPUDynamicBeam:
     def __init__(self, owner: Any) -> None:
         self.owner = weakref.proxy(owner)
         self.buffers: dict[int, dict[str, Any]] = {}
-        self.candidates: dict[tuple[int, int], tuple[torch.Tensor, ...]] = {}
+        self._overflow: tuple[torch.Tensor, ...] | None = None
         self.reset()
 
     def reset(self) -> None:
@@ -74,17 +66,20 @@ class GPUDynamicBeam:
             setattr(owner, name, value)
 
     def candidate_buffers(self, rows: int, width: int) -> tuple[torch.Tensor, ...]:
-        key = rows, width
-        if key not in self.candidates:
-            device = self.owner.beam.state.device
-            self.candidates[key] = (
-                torch.empty(key, dtype=torch.int32, device=device),
-                torch.empty(key, dtype=torch.float32, device=device),
-                torch.empty(key, dtype=torch.bool, device=device),
-            )
-        return self.candidates[key]
+        # Selection consumes these tensors before the next step, outside the
+        # forward graph. A request can override K beyond the prewarmed workspace.
+        owner = self.owner
+        size = rows * width
+        buffers = (owner.tokens, owner.scores, owner.valid)
+        if size > owner.tokens.numel():
+            if self._overflow is None or self._overflow[0].numel() < size:
+                self._overflow = tuple(t.new_empty(size) for t in buffers)
+            buffers = self._overflow
+        return tuple(t.view(-1)[:size].view(rows, width) for t in buffers)
 
-    def advance(self, view: Any, tensors: tuple[torch.Tensor, ...], last: bool) -> None:
+    def advance(
+        self, view: Any, tensors: tuple[torch.Tensor, ...], last: bool, *, publish_parents: bool
+    ) -> None:
         tokens, local_scores, mask = tensors
         finite = torch.isfinite(local_scores)
         bad = (mask & ~finite).reshape(view.batch_size, -1).any(dim=1)
@@ -95,16 +90,20 @@ class GPUDynamicBeam:
         if view.kind == "prefill":
             self.state.initialize(candidates, view.output_width)
         else:
-            self.state.select(
+            selected = self.state.select(
                 candidates,
                 view.input_width,
                 view.output_width,
                 view.stage_index,
                 is_last=last,
             )
+            if not last and publish_parents:
+                # OneLA follows direct parents in the same order as the KV gather.
+                target.history_parent_ids[
+                    : view.batch_size, view.stage_index, : view.output_width
+                ].copy_(selected["local_parent_ids"])
         # Publish into the existing capacity-sized control state. Input binding
         # reads only the live-width slice; addresses used by controls stay fixed.
-        target = self.owner.beam.state
         batch, width = view.batch_size, view.output_width
         scores, sequence = self.state.scores, self.state.sequence
         assert scores is not None and sequence is not None

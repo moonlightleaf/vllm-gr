@@ -72,7 +72,21 @@ def _run(model_env: str, mode: str, path: Path) -> None:
         # FlashInfer (H100) otherwise saves states only at native block boundaries.
         args["prefix_match_unit"] = _GRID
         gr["user_kv"] = dict(enabled=True, namespace="test", max_users=8, max_blocks=64)
-    params = BeamSearchParams(beam_width=_WIDTH, max_tokens=3, ignore_eos=True, temperature=1.0)
+    searches = [
+        BeamSearchParams(
+            beam_width=_WIDTH,
+            max_tokens=3,
+            ignore_eos=True,
+            temperature=1.0,
+            dynamic_beam_widths=widths,
+            per_parent_beam_widths=candidates,
+        )
+        for widths, candidates in (
+            (None, None),
+            ([5, _WIDTH, 8], [5, 4, 2]),
+            ([_WIDTH, 5, 7], [_WIDTH, 1, 2]),
+        )
+    ]
     results = []
     with GRLLM(**args, attention_config={"backend": "CUSTOM"}, gr=gr) as llm:
         dispatched: list[tuple[int, int]] = []
@@ -93,22 +107,33 @@ def _run(model_env: str, mode: str, path: Path) -> None:
             if managed:
                 digest = history_token_digest(prompt[:length])
                 options["user_kv_refs"] = [UserKVRef(uid, "v1", length, digest, operation)]
-            (result,) = llm.beam_search(
-                [{"prompt_token_ids": prompt}],
-                params,
-                output_mode="full",
-                use_tqdm=False,
-                **options,
-            )
-            if managed:
-                export = operation == "populate" and uid not in populated
-                groups = len(cache.layout.state_group_ids) if export else 0
-                assert dispatched == [(expected, groups)], (uid, len(prompt), operation, dispatched)
-                dispatched.clear()
-                if operation == "populate":
-                    populated.add(uid)
-            assert len(result.sequences) == _WIDTH
-            results.append([[s.tokens[len(prompt) :], s.cum_logprob] for s in result.sequences])
+            # Rotate the first writer so each schedule exports a fresh GDN checkpoint.
+            offset = _HISTORIES.index(length) % len(searches)
+            outputs = []
+            for params in searches[offset:] + searches[:offset]:
+                (result,) = llm.beam_search(
+                    [{"prompt_token_ids": prompt}],
+                    params,
+                    output_mode="full",
+                    use_tqdm=False,
+                    **options,
+                )
+                if managed:
+                    export = operation == "populate" and uid not in populated
+                    groups = len(cache.layout.state_group_ids) if export else 0
+                    assert dispatched == [(expected, groups)], (
+                        uid,
+                        len(prompt),
+                        operation,
+                        params.dynamic_beam_widths,
+                        dispatched,
+                    )
+                    dispatched.clear()
+                    if operation == "populate":
+                        populated.add(uid)
+                assert len(result.sequences) == (params.dynamic_beam_widths or [_WIDTH])[-1]
+                outputs.append([[s.tokens[len(prompt) :], s.cum_logprob] for s in result.sequences])
+            results.append(outputs)
     path.write_text(json.dumps(results))
 
 

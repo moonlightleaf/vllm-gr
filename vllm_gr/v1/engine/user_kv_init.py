@@ -11,12 +11,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Mamb
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_gr.v1.core.prefill_planner import PrefillPlanner
-from vllm_gr.v1.core.user_kv_cache import (
-    EagerUserKVPolicy,
-    HistoryLayout,
-    UserKVCache,
-    UserKVGraphPolicy,
-)
+from vllm_gr.v1.core.user_kv_cache import HistoryLayout, UserKVCache
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -116,15 +111,11 @@ def init_user_kv_cache(engine: Any, config: GRConfig) -> None:
     if max_blocks >= manager.block_pool.num_gpu_blocks - 1:
         raise ValueError("gr.user_kv.max_blocks must leave native KV capacity available")
     layout = None
-    policy: UserKVGraphPolicy
     if mapping is not None:
-        # Startup validation admits hybrid User KV only without captured graphs.
         layout = _hybrid_history_layout(groups, mapping.full_attention_group_id, block_size)
         _validate_smallest_history(manager, layout, block_size, max_blocks)
-        policy = EagerUserKVPolicy()
-    else:
-        platform = get_current_gr_platform(required=False)
-        policy = platform.get_user_kv_graph_policy(engine.model_executor)
+    platform = get_current_gr_platform(required=False)
+    policy = platform.get_user_kv_admission_policy(engine.model_executor)
     engine.scheduler._gr_user_kv_cache = UserKVCache(
         manager, config.user_kv, block_size, policy, layout
     )

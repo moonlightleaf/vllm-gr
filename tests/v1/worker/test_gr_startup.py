@@ -361,7 +361,7 @@ def test_opt_in_startup_capture_uses_requested_rows(
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 @pytest.mark.parametrize("profile_only", [True, False])  # type: ignore[misc]
-def test_hybrid_startup_keeps_fixed_width_with_extra_graph_widths(
+def test_hybrid_startup_captures_configured_widths_in_descending_rows(
     capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch, profile_only: bool
 ) -> None:
     worker = capture_runtime[0]
@@ -372,9 +372,9 @@ def test_hybrid_startup_keeps_fixed_width_with_extra_graph_widths(
     monkeypatch.setattr(startup, "_capture_batch", capture)
 
     assert capture_multibatch_forward(worker, profile_only=profile_only)
-    assert get_v2_runtime(worker).startup_captured_shapes == {(1, 4), (2, 4)}
-    assert [call.args[1] for call in capture.call_args_list] == [2, 1]
-    assert all(call.kwargs.get("width") is None for call in capture.call_args_list)
+    shapes = [(2, 4), (1, 4), (2, 2), (1, 2)]
+    assert get_v2_runtime(worker).startup_captured_shapes == set(shapes)
+    assert [(c.args[1], c.kwargs.get("width", 4)) for c in capture.call_args_list] == shapes
 
 
 def test_cuda_startup_skips_batches_above_capacity(
