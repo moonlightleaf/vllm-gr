@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Build a single-trie constraint artifact from an offline triples catalog."""
+"""Helpers for building offline constraint table artifacts."""
 
 from __future__ import annotations
 
@@ -11,6 +11,17 @@ from pathlib import Path
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
+
+
+def resolve_text_vocab_size(model_config: object, *, model: str | Path) -> int:
+    """Use the text decoder's vocabulary for both flat and composite configs."""
+    text_config = getattr(model_config, "text_config", None)
+    if text_config is None:
+        text_config = model_config
+    vocab_size = getattr(text_config, "vocab_size", None)
+    if type(vocab_size) is not int or vocab_size <= 0:
+        raise ValueError(f"model {model!r} does not expose a positive integer vocab_size")
+    return vocab_size
 
 
 def load_triples(path: Path) -> list[list[str]]:
@@ -43,10 +54,11 @@ def build_single_trie_artifact(
 
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
     model_config = AutoConfig.from_pretrained(model, trust_remote_code=True)
+    vocab_size = resolve_text_vocab_size(model_config, model=model)
     tokenizer_digest = compute_tokenizer_digest(tokenizer)
     table = ConstraintTableArtifactCompiler(
         tokenizer,
-        int(model_config.vocab_size),
+        vocab_size,
         tokenizer_digest=tokenizer_digest,
     ).compile_catalog(load_triples(catalog))
     artifact_digest = save_constraint_table_artifact(table, artifact_path)

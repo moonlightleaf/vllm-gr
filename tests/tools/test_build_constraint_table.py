@@ -46,19 +46,54 @@ def _tokenizer() -> MagicMock:
     return tokenizer
 
 
-@pytest.mark.l1  # type: ignore[misc]
-def test_legacy_triples_build_matches_strict_artifact(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    model = tmp_path / "model"
-    model.mkdir()
-    tokenizer = _tokenizer()
+def _mock_model_loaders(
+    monkeypatch: pytest.MonkeyPatch, config: SimpleNamespace
+) -> tuple[MagicMock, MagicMock]:
     transformers = ModuleType("transformers")
-    auto_tokenizer = MagicMock(return_value=tokenizer)
-    auto_config = MagicMock(return_value=SimpleNamespace(vocab_size=20))
+    auto_tokenizer = MagicMock(return_value=_tokenizer())
+    auto_config = MagicMock(return_value=config)
     transformers.AutoTokenizer = SimpleNamespace(from_pretrained=auto_tokenizer)  # type: ignore[attr-defined]
     transformers.AutoConfig = SimpleNamespace(from_pretrained=auto_config)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "transformers", transformers)
+    return auto_tokenizer, auto_config
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("nested", [False, True], ids=["flat", "nested"])  # type: ignore[misc]
+@pytest.mark.parametrize("invalid", [None, 0, -1, True, "20"])  # type: ignore[misc]
+def test_builders_reject_invalid_vocab_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool, invalid: object
+) -> None:
+    config = SimpleNamespace(vocab_size=invalid)
+    if nested:
+        config = SimpleNamespace(vocab_size=20, text_config=config)
+    _mock_model_loaders(monkeypatch, config)
+    triples = tmp_path / "triples.json"
+    triples.write_text(json.dumps(compile_relations_json([["1", "2", "3"]])))
+    output = tmp_path / "table.safetensors"
+
+    with pytest.raises(ValueError, match="positive integer vocab_size"):
+        build_single_trie_artifact(tmp_path, triples, output)
+    with pytest.raises(ValueError, match="positive integer vocab_size"):
+        build_constraint_table(
+            triples_path=triples, model=str(tmp_path), revision=None, output_path=output
+        )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("config", "vocab_size"),
+    [
+        pytest.param(SimpleNamespace(vocab_size=20), 20, id="flat"),
+        pytest.param(SimpleNamespace(text_config=SimpleNamespace(vocab_size=32)), 32, id="nested"),
+    ],
+)
+def test_legacy_triples_build_matches_strict_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: SimpleNamespace, vocab_size: int
+) -> None:
+    model = tmp_path / "model"
+    model.mkdir()
+    auto_tokenizer, auto_config = _mock_model_loaders(monkeypatch, config)
 
     legacy = tmp_path / "legacy.json"
     legacy.write_text(
@@ -82,14 +117,14 @@ def test_legacy_triples_build_matches_strict_artifact(
     assert build_strict(triples_path=canonical) == (
         artifact_digest,
         tokenizer_digest,
-        20,
+        vocab_size,
     )
     assert output.read_bytes() == reference.read_bytes()
     loaded = load_constraint_table_artifact(
         output,
         expected_digest=artifact_digest,
         expected_tokenizer_digest=tokenizer_digest,
-        expected_vocab_size=20,
+        expected_vocab_size=vocab_size,
     )
     assert loaded.first_token_ids.tolist() == [1]
     assert loaded.prefix1_values.tolist() == [2, 4]
@@ -230,15 +265,21 @@ def test_remote_model_requires_revision_before_loading() -> None:
         )
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "config",
+    [
+        pytest.param(SimpleNamespace(vocab_size=20), id="flat"),
+        pytest.param(
+            SimpleNamespace(vocab_size=64, text_config=SimpleNamespace(vocab_size=20)),
+            id="nested",
+        ),
+    ],
+)
 def test_build_tries_manifest_uses_relative_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: SimpleNamespace
 ) -> None:
-    transformers = ModuleType("transformers")
-    transformers.AutoTokenizer = SimpleNamespace(from_pretrained=lambda *a, **kw: _tokenizer())  # type: ignore[attr-defined]
-    transformers.AutoConfig = SimpleNamespace(  # type: ignore[attr-defined]
-        from_pretrained=lambda *a, **kw: SimpleNamespace(vocab_size=20)
-    )
-    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    _mock_model_loaders(monkeypatch, config)
     for index, c in enumerate((3, 5)):
         (tmp_path / f"trie{index}.json").write_text(
             json.dumps(compile_relations_json([["1", "2", str(c)]]))
@@ -262,6 +303,7 @@ def test_build_tries_manifest_uses_relative_paths(
         expected_vocab_size=vocab,
         expected_format="constraint_table_v2",
     )
+    assert vocab == 20
     assert loaded.root_offsets.tolist() == [0, 1, 2]
     assert loaded.prefix1_pair_keys.tolist() == [22, 422]
     assert loaded.prefix2_values.tolist() == [3, 5]

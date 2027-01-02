@@ -15,6 +15,7 @@ from typing import Any
 import regex as re
 
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
+from vllm_gr.constraints.artifact_builder import resolve_text_vocab_size
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
 
@@ -102,9 +103,7 @@ def build_constraint_table(
     }
     tokenizer = AutoTokenizer.from_pretrained(model, **load_kwargs)
     model_config = AutoConfig.from_pretrained(model, **load_kwargs)
-    vocab_size = getattr(model_config, "vocab_size", None)
-    if type(vocab_size) is not int or vocab_size <= 0:
-        raise ValueError(f"model {model!r} does not expose a positive integer vocab_size")
+    vocab_size = resolve_text_vocab_size(model_config, model=model)
 
     if (triples_path is None) == (multi_trie_manifest_path is None):
         raise ValueError("provide exactly one of --triples or --tries")
