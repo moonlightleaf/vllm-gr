@@ -26,8 +26,9 @@ three SID token IDs.
 Pair keys are `int64` and the other tensors are `int32`. Offsets address the
 concatenated arrays. The Trie ID distinguishes identical token prefixes in
 different catalogs. For a single-Trie file, the loader derives the root interval
-`[0, len(first_token_ids)]`. The tensor payload is limited to 512 MiB, and the
-device operators reject `max_top_k > 256`. See the
+`[0, len(first_token_ids)]`. The tensor payload is limited to 512 MiB. The per-parent
+output limit (`max_top_k`) is 1024 on CUDA and 256 on Ascend. A prefix may
+have more legal continuations than this output limit. See the
 [table validation](../../../vllm_gr/constraints/table.py) and
 [safetensors reader and writer](../../../vllm_gr/constraints/artifact.py).
 
@@ -81,6 +82,11 @@ For wide FP32 rows the selector refines a radix cutoff only when the valid
 candidates exceed K. When a boundary bin needs one more winner, a single
 reduction can resolve up to 16 remaining score bits and the CSR offset.
 For short rows the ordered path can rank just eight lanes.
+For K above 256, the device-step kernel sizes each Decode stage from its
+maximum fanout, rounded up to a power of two with a minimum of 32 lanes.
+When that bucket is smaller than K, the kernel ranks only the bucket and
+masks the remaining output slots. The row stride and CSR edge storage still
+use K. Prefill keeps its original root layout.
 
 With `gr.constraint_table.allow_unstable_topk`, the worker can pass the
 compacted IDs, scores and matching CSR edges directly to request-level

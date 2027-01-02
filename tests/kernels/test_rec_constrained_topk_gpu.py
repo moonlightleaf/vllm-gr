@@ -592,40 +592,34 @@ def test_cuda_invalid_prefix_returns_only_padding() -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_cuda_step_zero_supports_top_k_256(dtype: torch.dtype) -> None:
-    device = torch.device("cuda")
-    vocab_size = 512
-    first = torch.arange(300, dtype=torch.int32, device=device)
-    logits = torch.randn((2, vocab_size), dtype=dtype, device=device)
-    prefixes = torch.zeros((2, 3), dtype=torch.int32, device=device)
-    empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
-    empty_i64 = torch.empty(0, dtype=torch.int64, device=device)
-    offsets = torch.zeros(vocab_size + 1, dtype=torch.int32, device=device)
-    pair_offsets = torch.zeros(1, dtype=torch.int32, device=device)
-    inputs = (
-        logits,
-        prefixes,
-        first,
-        offsets,
-        empty_i32,
-        empty_i64,
-        pair_offsets,
-        empty_i32,
-        torch.ones(1, dtype=torch.float32, device=device),
+@pytest.mark.parametrize(
+    "step,degree,top_k",
+    [(0, 1025, 256), (0, 1025, 512), (0, 2049, 1024), (1, 2049, 257), (2, 2049, 1000)],
+)
+@pytest.mark.l2
+def test_cuda_wide_top_k(dtype: torch.dtype, step: int, degree: int, top_k: int) -> None:
+    inputs = _uniform_degree_inputs(dtype, rows=4, degree=degree)
+    logits = inputs[0]
+    # Force a cutoff tie, a winner at the very end and valid -inf scores.
+    logits[0].fill_(-1)
+    logits[0, degree - 1] = 1
+    logits[1, :degree].fill_(-torch.inf)
+    logits[1, 0] = -0.0
+    logits[1, 1] = 0.0
+    kwargs = dict(
+        current_step=step,
+        top_k=top_k,
+        max_prefix1_degree=degree,
+        max_prefix2_degree=degree,
     )
-    tokens, logprobs, valid_mask, counts = rec_constrained_topk_cuda(
-        *inputs, current_step=0, top_k=256
-    )
-    expected_tokens, _ = rec_constrained_topk_torch(*inputs, current_step=0, top_k=256)
+    tokens, logprobs, valid_mask, counts = rec_constrained_topk_cuda(*inputs, **kwargs)
+    expected_tokens, _ = rec_constrained_topk_torch(*inputs, **kwargs)
     expected_logprobs = _full_window_logprobs(
-        inputs,
-        expected_tokens,
-        valid_mask,
-        current_step=0,
+        inputs, expected_tokens, valid_mask, current_step=step
     )
     assert torch.equal(tokens, expected_tokens.to(torch.int32))
     torch.testing.assert_close(logprobs, expected_logprobs, rtol=2e-3, atol=2e-3)
-    assert counts.cpu().tolist() == [300, 300]
+    assert counts.cpu().tolist() == [degree] * 4
     assert valid_mask.all()
 
 

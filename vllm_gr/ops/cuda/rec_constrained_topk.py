@@ -593,22 +593,25 @@ def _fused_topk_kernel(
     count = tl.minimum(top_k, valid_degree)
     ids = output_ids + row * top_k
     keys = (output_logprobs + row * top_k).to(tl.pointer_type(tl.int32))
+    # A stage can have fewer legal edges than output slots. Rank only its
+    # own bucket and expand the result under the output mask below.
+    RANK_BLOCK: tl.constexpr = min(BLOCK, OUTPUT_BLOCK)
     # A request-level Beam selection will rank these candidates. If
     # every edge fits and is in the window, CSR order already suffices.
-    if DEFER_SORT and BLOCK <= 1024 and OUTPUT_BLOCK > 1 and degree == count:
-        lanes = tl.arange(0, OUTPUT_BLOCK)
+    if DEFER_SORT and BLOCK <= 1024 and RANK_BLOCK > 1 and degree == count:
+        lanes = tl.arange(0, RANK_BLOCK)
         selected_offsets = lanes.to(tl.int64)
         selected_scores = tl.gather(score, lanes, axis=0)
     # Decode often has only a few legal children, even for a large
     # catalog. Rank a small prefix and let valid_output mask the tail.
-    elif not DEFER_SORT and OUTPUT_BLOCK >= 8 and BLOCK <= 1024 and degree <= 8:
+    elif not DEFER_SORT and RANK_BLOCK >= 8 and BLOCK <= 1024 and degree <= 8:
         lanes = tl.arange(0, 8)
         short_scores = tl.gather(score, lanes, axis=0)
         short_mask = tl.gather(candidate_mask.to(tl.int32), lanes, axis=0) != 0
         best_offsets, best_scores = _rank_candidates(
             short_scores, short_mask, lanes, count, ids, keys, tl.float32, 8
         )
-        ranks = tl.arange(0, OUTPUT_BLOCK) % 8
+        ranks = tl.arange(0, RANK_BLOCK) % 8
         selected_offsets = tl.gather(best_offsets, ranks, axis=0)
         selected_scores = tl.gather(best_scores, ranks, axis=0)
     # Scaling up distinct FP16/BF16 values by a normal positive divisor
@@ -628,13 +631,13 @@ def _fused_topk_kernel(
             ids,
             keys,
             logits.dtype.element_ty,
-            OUTPUT_BLOCK,
+            RANK_BLOCK,
             DEFER_SORT,
         )
         selected_scores = selected_scores / temperature
     else:
         selected_offsets, selected_scores = _rank_candidates(
-            score, candidate_mask, offsets, count, ids, keys, tl.float32, OUTPUT_BLOCK, DEFER_SORT
+            score, candidate_mask, offsets, count, ids, keys, tl.float32, RANK_BLOCK, DEFER_SORT
         )
 
     # The full-window denominator keeps scores comparable across parents.
@@ -679,6 +682,14 @@ def _fused_topk_kernel(
     offsets = tl.arange(0, OUTPUT_BLOCK)
     output_mask = offsets < top_k
     valid_output = output_mask & (offsets < valid_degree)
+    if RANK_BLOCK < OUTPUT_BLOCK:
+        shape: tl.constexpr = (OUTPUT_BLOCK // RANK_BLOCK, RANK_BLOCK)
+        selected_offsets = tl.reshape(
+            tl.broadcast_to(selected_offsets[None, :], shape), (OUTPUT_BLOCK,)
+        )
+        selected_scores = tl.reshape(
+            tl.broadcast_to(selected_scores[None, :], shape), (OUTPUT_BLOCK,)
+        )
     if step == 0:
         default_token = tl.load(first_ids, mask=first_count > 0, other=0)
         first_begin = begin if TRIE_COUNT > 1 else 0
@@ -1478,9 +1489,13 @@ def _rec_constrained_topk_cuda_out_unchecked(
     block = triton.next_power_of_2(max(top_k, candidate_count, 1))
     stage_blocks = None
     if specialize_steps and device_step is not None:
-        stage_blocks = tuple(
-            triton.next_power_of_2(max(top_k, degree, 1))
-            for degree in (first_count, max_prefix1_degree, max_prefix2_degree)
+        # Preserve the root layout and small-K launches. Decode can have
+        # hundreds of parents but only a few legal edges per parent.
+        decode_floor = top_k if top_k <= 256 else 32
+        stage_blocks = (
+            triton.next_power_of_2(max(top_k, first_count)),
+            triton.next_power_of_2(max(decode_floor, max_prefix1_degree)),
+            triton.next_power_of_2(max(decode_floor, max_prefix2_degree)),
         )
     flat_prefixes = sequence_group.view(rows, sequence_group.shape[-1])
     return _launch_rec_constrained_topk_cuda_out(

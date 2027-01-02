@@ -70,10 +70,11 @@ def test_stage_pair_lookup_at_row_boundary(degree):
 
 
 @pytest.mark.parametrize("allow_unstable", [False, True])
-def test_stage_fp32_radix_low_byte_and_tie_order(allow_unstable):
+@pytest.mark.parametrize("k", [127, 1024])
+def test_stage_fp32_radix_low_byte_and_tie_order(allow_unstable, k):
     # The model head can produce FP32 logits even for BF16 weights. The
     # cutoff bin needs one survivor in rows 0/1, two in row 2 and K in row 3.
-    rows, vocab, degree, k = 4, 8192, 5939, 127
+    rows, vocab, degree = 4, 8192, 5939
     args = _wide_window_inputs(torch.float32, rows, vocab, degree)
     logits = args[0].fill_(-4)
     args[-1].fill_(1)
@@ -81,9 +82,9 @@ def test_stage_fp32_radix_low_byte_and_tie_order(allow_unstable):
     logits[0, 20] = 6
     logits[2, : k - 2] = 4
     eps = torch.finfo(torch.float32).eps
-    logits[:, 512:degree] = 1
+    logits[:, k:degree] = 1
     logits[:, [1024, 2048, 4096]] = 1 + 75 * eps
-    logits[1, 512:degree] = -1 - 100 * eps
+    logits[1, k:degree] = -1 - 100 * eps
     logits[1, degree - 1] = -1 - eps
     tokens, scores, valid, counts = select(
         *args,
@@ -222,7 +223,7 @@ def _check_window_order(dtype, vocab, degrees, k, temperature, stages):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("k", [1, 7, 127, 128, 129])
+@pytest.mark.parametrize("k", [1, 7, 127, 128, 129, 1024])
 @pytest.mark.parametrize("case", ["normal", "large", "ties", "invalid", "nan"])
 def test_stage_capacities_and_graph_replay(dtype, k, case):
     args = list(_wide_window_inputs(dtype, 8, 24576, 5939))
@@ -338,13 +339,14 @@ def _stage_tries(prefix1_degree=5, trie_count=2):
 
 
 @pytest.mark.parametrize("allow_unstable", [False, True])
-def test_csr_next_states_follow_grouped_beams_across_graph_replays(allow_unstable):
+@pytest.mark.parametrize("k", [4, 1000])
+def test_csr_next_states_follow_grouped_beams_across_graph_replays(allow_unstable, k):
     from vllm_gr.constraints.backend import ConstraintMetadata
     from vllm_gr.constraints.loader import _upload_cuda_backend
 
     # Two roots share (a, b) but allow different third tokens. W != K,
     # two children of the same parent survive, and the last lane is inactive.
-    batch, width, k = 2, 3, 4
+    batch, width = 2, 3
     rows = batch * width
     backend, _ = _upload_cuda_backend(
         _stage_tries(),
@@ -398,7 +400,11 @@ def test_csr_next_states_follow_grouped_beams_across_graph_replays(allow_unstabl
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         cached()
-    for iteration, indices in enumerate(([[1, 0, -1], [4, 7, 10]], [[4, 5, 8], [2, 3, 9]])):
+    selections = (
+        [[1, 0, -1], [k, k + 3, 2 * k + 2]],
+        [[k, k + 1, 2 * k], [2, 3, 2 * k + 1]],
+    )
+    for iteration, indices in enumerate(selections):
         step.fill_(1)
         prefixes[:, 0] = first
         edges.fill_(-9)
@@ -491,7 +497,7 @@ def test_wide_stage_warmup_covers_both_register_limits(monkeypatch):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("trie_count,prefix1_degree,max_top_k", [(1, 5, 129), (2, 9, 256)])
+@pytest.mark.parametrize("trie_count,prefix1_degree,max_top_k", [(1, 5, 129), (2, 9, 1024)])
 def test_stage_warmup_covers_request_variants(
     monkeypatch, dtype, trie_count, prefix1_degree, max_top_k
 ):

@@ -29,7 +29,7 @@ MAX_BEAM_WIDTH = 1024
 # Unconstrained Top-K supports the full Beam capacity. Constraint-table
 # operators have a separate output limit, checked when loading the backend.
 MAX_CANDIDATE_WIDTH = MAX_BEAM_WIDTH
-MAX_CONSTRAINT_CANDIDATE_WIDTH = 256
+MAX_CONSTRAINT_CANDIDATE_WIDTH = 1024
 # Conservative startup resource policy, including the implicit max-width bank.
 # This bounds retained width count; it is not a guarantee that graphs fit memory.
 MAX_NPU_BEAM_GRAPH_WIDTHS = 8
